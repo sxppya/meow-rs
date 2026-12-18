@@ -130,7 +130,7 @@ jobs:
           # bare core binary must not DT_NEEDED it. -static-libstdc++
           # makes the final clang link pull libc++_static instead.
           # The NEEDED check below verifies this actually took.
-          RUSTFLAGS: "-C link-arg=-static-libstdc++"
+          RUSTFLAGS: "-C link-arg=-static-libstdc++ -C link-arg=-Wl,--as-needed"
         run: |
           set -euo pipefail
           llvm="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
