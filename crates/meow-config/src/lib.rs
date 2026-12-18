@@ -2485,12 +2485,23 @@ fn scan_top_level_anchor_keys(content: &str) -> Vec<String> {
         if line.starts_with([' ', '\t']) {
             if let Some(holder) = &current {
                 let trimmed = line.trim_start();
+                // Anchor definition forms seen in operator configs:
+                // `key: &name`, `key:&name`, `- &name`, a bare `&name`
+                // line above its block mapping, and flow entries such
+                // as `{<<: *x, other: &name}`. A plain scalar `a & b`
+                // does not count: the `&` must be followed directly by
+                // an anchor name and preceded by a mapping/list marker.
                 let defines_anchor = trimmed
-                    .split_once(": &")
-                    .is_some_and(|(_, a)| anchor_name_len(a) > 0)
-                    || trimmed
-                        .strip_prefix("- &")
-                        .is_some_and(|a| anchor_name_len(a) > 0);
+                    .strip_prefix('&')
+                    .is_some_and(|a| anchor_name_len(a) > 0)
+                    || trimmed.match_indices('&').any(|(i, _)| {
+                        let before = trimmed[..i].trim_end();
+                        (before.ends_with(':')
+                            || before.ends_with('-')
+                            || before.ends_with('{')
+                            || before.ends_with(','))
+                            && anchor_name_len(&trimmed[i + 1..]) > 0
+                    });
                 if defines_anchor && !keys.contains(holder) {
                     keys.push(holder.clone());
                 }
@@ -2517,10 +2528,24 @@ fn scan_top_level_anchor_keys(content: &str) -> Vec<String> {
         }
         current = Some(key.to_string());
         let rest = rest.trim_start();
-        if let Some(anchor) = rest.strip_prefix('&') {
-            if anchor_name_len(anchor) > 0 && !keys.iter().any(|k| k == key) {
-                keys.push(key.to_string());
-            }
+        // `key: &anchor` and the single-line flow holder form
+        // `rule-anchor: {listext: &listext {...}}` both define anchors
+        // on the top-level line itself.
+        let defines_anchor = rest
+            .strip_prefix('&')
+            .is_some_and(|a| anchor_name_len(a) > 0)
+            || rest.match_indices('&').any(|(i, _)| {
+                let before = rest[..i].trim_end();
+                (before.ends_with(':') || before.ends_with('{') || before.ends_with(','))
+                    && anchor_name_len(&rest[i + 1..]) > 0
+            });
+        // `rule-anchor` is the conventional holder name in mihomo
+        // templates and mihomo itself ignores the key; count it even
+        // when the block's anchors were edited away (dead holder), so
+        // it stops warning as an unknown top-level key. Only this exact
+        // name is exempt — typo keys still warn.
+        if (key == "rule-anchor" || defines_anchor) && !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
         }
     }
     keys

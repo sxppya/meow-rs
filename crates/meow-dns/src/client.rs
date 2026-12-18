@@ -1263,6 +1263,30 @@ impl DnsClient {
         self.proxy.as_ref()
     }
 
+    /// Whether this client may answer a bootstrap lookup — one issued
+    /// while resolving the server hostname of the very proxy a nameserver
+    /// exchange is dialing through, so the answer must not itself need a
+    /// proxy dial. Untagged clients qualify, and so do `#DIRECT`-tagged
+    /// ones: DIRECT is not a proxy hop, its dial is a plain connect to
+    /// the upstream address and needs no hostname resolution of its own.
+    /// Treating `#DIRECT` as proxied here fenced out exactly the
+    /// upstream `dns.proxy-server-nameserver` exists to provide, and the
+    /// lookup fell through to the system resolver — which, before the
+    /// DNS-hijack listener is up, answers airport node domains with an
+    /// instant NODATA and kills every health probe at cold start. The
+    /// respect-rules sentinel is excluded even though it can report
+    /// `AdapterType::Direct` before its dialer is published: once
+    /// published it routes by rules and may pick a proxy node.
+    pub fn is_bootstrap_safe(&self) -> bool {
+        match &self.proxy {
+            None => true,
+            Some(proxy) => {
+                proxy.adapter_type() == meow_common::AdapterType::Direct
+                    && proxy.name() != crate::RESPECT_RULES_PROXY
+            }
+        }
+    }
+
     /// Drop this client's pooled upstream connections — `tcp://` sockets
     /// and, under `encrypted`, DoT/DoH TLS sessions — so the next query
     /// dials fresh (issue #695). Idle conns close now unless the pool is

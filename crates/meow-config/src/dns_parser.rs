@@ -1056,7 +1056,14 @@ fn circular_proxy_tags(
         .filter_map(|entry| {
             let name = entry.proxy.as_deref()?;
             let proxy = proxy_registry.get(name)?;
-            if is_ip_literal_addr(proxy.addr()) {
+            // DIRECT (and any `type: direct` node) is not reached by
+            // hostname — its dial is a plain connect to the upstream
+            // address, so a `#DIRECT` tag cannot be circular. Its
+            // `addr()` is empty, which `is_ip_literal_addr` would
+            // otherwise report as a hostname.
+            if proxy.adapter_type() == meow_common::AdapterType::Direct
+                || is_ip_literal_addr(proxy.addr())
+            {
                 return None;
             }
             Some((entry.url.to_string(), name.to_string()))

@@ -3338,9 +3338,17 @@ rule-providers:
 
     #[test]
     fn parse_raw_yaml_anchor_holder_keys_and_lgbm() {
-        let yaml = "P: &P\n  type: http\n  interval: 86400\nSM: &SM {type: url-test, interval: 300}\nplain-typo-key: 1\nnote: a & b\nfind-process-mode: false\nlgbm-auto-update: true\nlgbm-update-interval: 72\nlgbm-url: https://example.invalid/model.bin\nrules:\n  - MATCH,DIRECT\n";
+        let yaml = "P: &P\n  type: http\n  interval: 86400\nSM: &SM {type: url-test, interval: 300}\nrule-anchor:\n  listext: &listext\n    type: http\n    behavior: classical\nflow-anchor: {domain: &domain {type: http, behavior: domain}}\nplain-typo-key: 1\nnote: a & b\nfind-process-mode: false\nlgbm-auto-update: true\nlgbm-update-interval: 72\nlgbm-url: https://example.invalid/model.bin\nrules:\n  - MATCH,DIRECT\n";
         let raw = super::parse_raw_yaml(yaml).expect("config parses");
-        assert_eq!(raw.anchor_keys, vec!["P".to_string(), "SM".to_string()]);
+        assert_eq!(
+            raw.anchor_keys,
+            vec![
+                "P".to_string(),
+                "SM".to_string(),
+                "rule-anchor".to_string(),
+                "flow-anchor".to_string()
+            ]
+        );
         assert!(raw.extra.contains_key("plain-typo-key"));
         assert_eq!(
             raw.find_process_mode,
@@ -3354,6 +3362,26 @@ rule-providers:
         );
         // lgbm-* are modelled fields, not unknown keys.
         assert!(!raw.extra.keys().any(|k| k.starts_with("lgbm-")));
+    }
+
+    #[test]
+    fn parse_raw_yaml_nested_anchor_holder_spacing_flow_and_dead() {
+        // Aligned spacing and flow holders are the forms the exact
+        // ": &" substring scan missed; an anchorless `rule-anchor:`
+        // is the conventional dead holder. A typo key still lands in
+        // `extra`, and a scalar `&` does not mark its holder.
+        let yaml = "rule-anchor:\n  listext:   &listext\n    type: http\nplain-typo-key: 1\nweird-holder:\n  filter: x &y\nrules:\n  - MATCH,DIRECT\n";
+        let raw = super::parse_raw_yaml(yaml).expect("config parses");
+        assert_eq!(raw.anchor_keys, vec!["rule-anchor".to_string()]);
+        assert!(raw.extra.contains_key("plain-typo-key"));
+
+        let flow = "rule-anchor: {listext: &listext {type: http}}\nrules:\n  - MATCH,DIRECT\n";
+        let raw = super::parse_raw_yaml(flow).expect("flow holder parses");
+        assert_eq!(raw.anchor_keys, vec!["rule-anchor".to_string()]);
+
+        let dead = "rule-anchor:\n  listext:\n    type: http\nrules:\n  - MATCH,DIRECT\n";
+        let raw = super::parse_raw_yaml(dead).expect("dead holder parses");
+        assert_eq!(raw.anchor_keys, vec!["rule-anchor".to_string()]);
     }
 
     #[test]

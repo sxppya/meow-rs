@@ -407,8 +407,7 @@ impl Client {
                         ))
                     })?;
                 // The injected dialer owns reachability — resolution,
-                // binding, the chain itself — so the resolve/connect
-                // troubleshooting arm below does not apply here.
+                // binding, the chain itself.
                 let transport = dialer.dial(host, port).await.map_err(|e| {
                     tracing::error!(
                         "[Client] Transport dialer failed for {}: {}",
@@ -446,50 +445,17 @@ impl Client {
                 {
                     Ok(stream) => stream,
                     Err(e) => {
-                        tracing::error!(
+                        // Debug, not error: the caller (health probe /
+                        // tunnel dial) already reports this failure once
+                        // with the proxy name attached. At error level a
+                        // cold start with dozens of anytls nodes whose
+                        // server hostnames do not resolve yet floods the
+                        // log with seven troubleshooting lines per node.
+                        tracing::debug!(
                             "[Client] Failed to connect to {}: {}",
                             self.server_addr,
                             e
                         );
-
-                        // Provide helpful error messages
-                        let error_str = format!("{}", e);
-                        if error_str.contains("lookup")
-                            || error_str.contains("DNS")
-                            || error_str.contains("Try again")
-                        {
-                            tracing::error!(
-                                "[Client] DNS resolution failed for '{}'",
-                                self.server_addr
-                            );
-                            tracing::error!("[Client] Troubleshooting steps:");
-                            tracing::error!(
-                                "[Client]   1. Check if server address is correct: {}",
-                                self.server_addr
-                            );
-                            tracing::error!(
-                                "[Client]   2. Try using IP address instead of hostname"
-                            );
-                            tracing::error!(
-                                "[Client]   3. Test DNS: nslookup $(echo {} | cut -d: -f1)",
-                                self.server_addr
-                            );
-                            tracing::error!(
-                                "[Client]   4. Test TCP connection: nc -zv $(echo {} | cut -d: -f1) $(echo {} | cut -d: -f2)",
-                                self.server_addr,
-                                self.server_addr
-                            );
-                        } else if error_str.contains("Connection refused") {
-                            tracing::error!(
-                                "[Client] Connection refused. Server may not be running or not listening on {}",
-                                self.server_addr
-                            );
-                        } else if error_str.contains("Connection timed out") {
-                            tracing::error!(
-                                "[Client] Connection timed out. Check network connectivity and firewall settings"
-                            );
-                        }
-
                         return Err(AnyTlsError::Io(e));
                     }
                 };

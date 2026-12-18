@@ -758,7 +758,7 @@ async fn query_pool_set(
     let started = tokio::time::Instant::now();
     let mut pending = FuturesUnordered::new();
     for client in clients {
-        if routing == UpstreamRouting::UnproxiedOnly && client.proxy().is_some() {
+        if routing == UpstreamRouting::UnproxiedOnly && !client.is_bootstrap_safe() {
             continue;
         }
         pending.push(async move {
@@ -2498,11 +2498,15 @@ impl Resolver {
     /// of tiers that can actually answer.
     fn bootstrap_tier_count(&self, host: &str) -> u32 {
         fn eligible(clients: &[Arc<DnsClient>]) -> bool {
-            clients.iter().any(|client| client.proxy().is_none())
+            clients.iter().any(|client| client.is_bootstrap_safe())
         }
 
         let matched = self.policy_match(host);
-        if matches!(matched, Some((_, true)))
+        // An exclusive policy tier with a bootstrap-safe upstream owns the
+        // bootstrap lookup too. One without (every upstream tagged with a
+        // real proxy) cannot answer it — the pipeline falls through to the
+        // main/fallback tiers for bootstrap routing, so count those.
+        if matches!(matched, Some((entry, true)) if eligible(&entry.nameservers))
             || self
                 .fallback_filter
                 .as_ref()
@@ -2563,21 +2567,46 @@ impl Resolver {
         // An exclusive policy match owns the query end-to-end (mihomo
         // `ipExchange` parity — upstream returns right after `matchPolicy`):
         // no domain gate, no IP gate on its answers, no other tier.
+        //
+        // Bootstrap routing is the one exception: it is not the policy
+        // query itself but the lookup for the server hostname of the proxy
+        // the policy upstream dials through. When every policy upstream
+        // is tagged with a real proxy, none of them can answer it (the
+        // pool filter would skip them all), so fall through to the
+        // main/fallback tiers — for the dedicated proxy-server resolver
+        // that is exactly the `proxy-server-nameserver` list, whose
+        // `#DIRECT` DoH exists for this. Without the fall-through the
+        // lookup degraded to the system resolver, whose instant NODATA
+        // for node domains killed every cold-start health probe before
+        // the DNS-hijack listener came up.
         let matched = self.policy_match(host);
         if let Some((entry, true)) = matched {
-            conn_note!(Dns, "nameserver-policy exclusively handles {host}");
-            if entry.nameservers.is_empty() {
-                Self::note_empty_exclusive_pool(host);
+            if routing == UpstreamRouting::UnproxiedOnly
+                && !entry
+                    .nameservers
+                    .iter()
+                    .any(|client| client.is_bootstrap_safe())
+            {
+                conn_note!(
+                    Dns,
+                    "bootstrap lookup for {host}: exclusive nameserver-policy tier \
+                     has no bootstrap-safe upstream; using the main tier"
+                );
+            } else {
+                conn_note!(Dns, "nameserver-policy exclusively handles {host}");
+                if entry.nameservers.is_empty() {
+                    Self::note_empty_exclusive_pool(host);
+                }
+                return query_pool_maybe_bounded(
+                    &entry.nameservers,
+                    host,
+                    want,
+                    self.ipv6,
+                    routing,
+                    tier_budget,
+                )
+                .await;
             }
-            return query_pool_maybe_bounded(
-                &entry.nameservers,
-                host,
-                want,
-                self.ipv6,
-                routing,
-                tier_budget,
-            )
-            .await;
         }
 
         // Domain-gate: skip primary entirely, go straight to fallback.
@@ -5628,7 +5657,10 @@ mod tests {
             "errno"
         }
         fn adapter_type(&self) -> meow_common::AdapterType {
-            meow_common::AdapterType::Direct
+            // A real proxy hop, not DIRECT: bootstrap routing must fence
+            // clients tagged with this adapter out (a `#DIRECT` tag is
+            // bootstrap-safe and would be queried).
+            meow_common::AdapterType::Socks5
         }
         fn addr(&self) -> &str {
             ""
@@ -5736,6 +5768,120 @@ mod tests {
             answer,
             Some(vec![IpAddr::from([192, 0, 2, 13])]),
             "a fallback tier with no unproxied upstream must not halve the main tier's budget"
+        );
+    }
+
+    /// `DIRECT` stand-in: bootstrap-safe by type, dials never expected
+    /// (the timed-A transport answers without a socket).
+    struct DirectStub {
+        health: meow_common::ProxyHealth,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for DirectStub {
+        fn name(&self) -> &str {
+            "DIRECT"
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Direct
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(
+            &self,
+            m: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            let ip = m.dst_ip.expect("direct stub dials an IP literal");
+            let stream = tokio::net::TcpStream::connect((ip, m.dst_port)).await?;
+            Ok(Box::new(stream))
+        }
+        async fn dial_udp(
+            &self,
+            _m: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            unimplemented!("direct stub has no UDP")
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl meow_common::Proxy for DirectStub {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    /// Cold-start regression: the dedicated proxy-server resolver's main
+    /// tier is a `#DIRECT`-tagged DoH and an exclusive
+    /// `proxy-server-nameserver-policy` entry routes node domains
+    /// through a real proxy. The bootstrap lookup for that proxy's own
+    /// server hostname must fall through the exclusive tier (which
+    /// cannot answer it) to the `#DIRECT` main tier instead of
+    /// degrading to the system resolver, whose instant NODATA for node
+    /// domains killed every health probe before the DNS-hijack
+    /// listener came up.
+    #[tokio::test]
+    async fn bootstrap_falls_through_exclusive_policy_to_direct_main_tier() {
+        let mut resolver = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            false,
+        );
+        let main_upstream = answering_tcp_a_upstream(
+            Ipv4Addr::new(192, 0, 2, 53),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        resolver.main = vec![Arc::new(DnsClient::tcp(main_upstream).with_proxy(
+            Arc::new(DirectStub {
+                health: meow_common::ProxyHealth::new(),
+            }),
+        ))];
+        let mut policy = NameserverPolicy::new().with_exclusive(true);
+        policy.insert_exact(
+            "node.example".into(),
+            PolicyEntry {
+                nameservers: vec![Arc::new(
+                    DnsClient::udp("203.0.113.53:53".parse().unwrap()).with_proxy(Arc::new(
+                        ErrnoProxy {
+                            health: meow_common::ProxyHealth::new(),
+                            gate: None,
+                            dials: Arc::new(AtomicUsize::new(0)),
+                        },
+                    )),
+                )],
+            },
+        );
+        resolver.policy = Some(policy);
+
+        let answer = resolver
+            .resolve_ips_bootstrap_only("node.example", meow_common::IpVersion::Dual)
+            .await;
+        assert_eq!(
+            answer,
+            Some(vec![IpAddr::from([192, 0, 2, 53])]),
+            "bootstrap must reach the #DIRECT main tier past the exclusive policy"
         );
     }
 
