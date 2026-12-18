@@ -24,6 +24,10 @@ fn main() {
         }
         println!("cargo:rustc-link-lib=static=c++_static");
         println!("cargo:rustc-link-lib=static=c++abi");
+        // Second pass: c++_static objects pulled above reference
+        // __cxa_guard_* from c++abi; archives are single-pass.
+        println!("cargo:rustc-link-lib=static=c++abi");
+        println!("cargo:rustc-link-lib=static=c++_static");
         println!("cargo:rustc-link-arg=-Wl,--as-needed");
     }
 }
