@@ -13,25 +13,46 @@
 //! - **FakeIP ICMP reply** on the shared interfaces when
 //!   `fakeip-icmp: reply`.
 //!
-//! Not ported (selecting them is a start error, never a silent
-//! downgrade): local TC data plane, shared socket-assign, Android netd
-//! cgroup takeover, Android package-name UID resolution
-//! (`include-package`/`exclude-package`), interface-change monitoring
-//! (host addresses, default-upstream and routes are snapshotted at
-//! start), and the coarse-time cgroup object variant.
+//! Android 15+ netd placeholder takeover *is* ported (`netd.rs`):
+//! when multi-program attach is refused and the hook's sole owner
+//! is a provable pass-through placeholder, it is replaced for the
+//! listener's lifetime and handed back on stop. Any other owner is
+//! kept and startup fails naming it.
 //!
-//! **Self-bypass gap, read before deploying local mode:** the internal
-//! listeners and DNS relay sockets register their socket cookies in
-//! `cgroup_socket_bypass`, so their own traffic is not re-captured.
-//! Outbound proxy/DNS dials made by the tunnel are *not* registered —
-//! meow has no global dialer socket hook to register them through, and
-//! this module does not pretend otherwise. Without an exclusion, a
-//! DIRECT outbound (or a proxy server connection) originating on this
-//! host will be captured by the cgroup hooks again and loop. Close the
-//! gap with `local.exclude-uid` for the meow process UID (running meow
-//! as its own user), `local.bypass-port`, or bypass rule-sets covering
-//! the proxy servers, until a dialer hook exists. Upstream solves this
-//! with a process-wide socket-protect registry; that is the follow-up.
+//! Not ported (selecting them is a start error, never a silent
+//! downgrade): local TC data plane, shared socket-assign, Android
+//! package-name UID resolution (`include-package`/
+//! `exclude-package` — upstream resolves them through the host
+//! app's PackageManager over JNI, which a standalone Rust binary
+//! does not have; use `include-uid`/`exclude-uid` or
+//! `include-android-user`), interface-change monitoring (host
+//! addresses, default-upstream and routes are snapshotted at
+//! start), multi-instance cgroup slots, and the coarse-time cgroup
+//! object variant.
+//!
+//! **Self-bypass:** the internal listeners and DNS relay sockets
+//! register their socket cookies in `cgroup_socket_bypass`, and —
+//! since the dialer hook landed — so does every outbound socket meow
+//! opens through `meow_common`'s dialer (`connect_tcp` /
+//! `connect_tcp_host` / `bind_udp` / `bind_udp_for_peer`: proxy
+//! adapters, DIRECT, DNS upstreams incl. DoH/DoT/DoQ, provider and
+//! geodata fetches, health checks, NTP). Starting the local scope
+//! registers a hook with the process-wide registry
+//! (`meow_common::register_self_bypass_hook`, GPL-3.0 port of
+//! upstream's dialer socket-protect registry) before the cgroup
+//! programs attach; stopping the listener unregisters it. Hook
+//! failure fails the dial closed rather than letting an unregistered
+//! socket loop through the cgroup hooks. Entries are deleted by the
+//! `sock_release` program when it attaches, otherwise they age out
+//! of the LRU bypass map (upstream's `lru_fallback`).
+//!
+//! Residual gaps (see `docs/ebpf-port.md`): sockets created outside
+//! the dialer — libc `getaddrinfo` when no host-resolver hook is
+//! installed (`dns.enable: false` on desktop), the vendored anytls
+//! server's direct target dials, external SIP003 plugin processes —
+//! and UDP listener reply sockets bound before this listener starts.
+//! `local.exclude-uid` for the meow process UID remains available as
+//! a belt-and-braces exclusion.
 //!
 //! DNS: when a scope's `dns-mode` is not `off`, intercepted port-53
 //! flows are relayed to `EbpfStartConfig::dns_listen` (meow's DNS
@@ -52,6 +73,8 @@ mod objects;
 mod backend;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod listener;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod netd;
 
 use std::net::SocketAddr;
 
@@ -85,6 +108,11 @@ pub struct EbpfHandle {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 struct Running {
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    // Outbound self-bypass hook registration; dropping it unregisters
+    // from the dialer registry. Declared before the backends so the
+    // hook is removed before the bypass map closes.
+    #[allow(dead_code)]
+    self_bypass_guard: Option<meow_common::SelfBypassHookGuard>,
     // Keep-alive only; order matters on drop: tasks aborted first (in
     // EbpfHandle::drop), then backends detach, then routes are removed.
     #[allow(dead_code)]
@@ -143,9 +171,11 @@ fn validate(cfg: &EbpfStartConfig) -> Result<(), String> {
         }
         if !local.include_package.is_empty() || !local.exclude_package.is_empty() {
             return Err(format!(
-                "ebpf listener {}: include-package/exclude-package are not ported yet \
-                 (Android package-name UID resolution); use include-uid/exclude-uid \
-                 or include-android-user",
+                "ebpf listener {}: include-package/exclude-package cannot be resolved \
+                 by a standalone binary (upstream asks the host Android app's \
+                 PackageManager over JNI); resolve the package UID yourself \
+                 (e.g. `cmd package list packages -U <pkg>` on device) and use \
+                 include-uid/exclude-uid, or include-android-user",
                 cfg.name
             ));
         }
@@ -188,6 +218,19 @@ fn validate(cfg: &EbpfStartConfig) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Android multi-user UID space: user * 100000 ..= +99999
+/// (upstream `androidUserRange` / sing-tun `BuildAndroidRules`).
+/// Config validation bounds the user id; saturation here is only
+/// belt-and-braces.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn android_user_uid_range(user: i64) -> meow_config::ebpf_listener::EbpfUidRange {
+    let start = (user.max(0) as u64).saturating_mul(100_000);
+    meow_config::ebpf_listener::EbpfUidRange {
+        start: start.min(u64::from(u32::MAX)) as u32,
+        end: (start + 99_999).min(u64::from(u32::MAX)) as u32,
+    }
 }
 
 fn prefixes_overlap(a: IpNet, b: IpNet) -> bool {
@@ -309,18 +352,27 @@ async fn start_linux(
     // Local scope first: its backend doubles as the self-bypass
     // registrar for shared-scope relay sockets.
     let mut local_backend: Option<Arc<backend::CgroupBackend>> = None;
+    let mut self_bypass_guard: Option<meow_common::SelfBypassHookGuard> = None;
     if let Some(local) = &config.local {
+        // Register the outbound self-bypass hook BEFORE the cgroup
+        // programs attach (upstream's prepare-then-attach order):
+        // dials in the startup window queue their cookies in the
+        // registration and flush into the bypass map on activation,
+        // so no outbound socket is ever captured unregistered. On any
+        // start failure below, the guard drops and unregisters.
+        let registration = Arc::new(backend::SelfBypassRegistration::new());
+        self_bypass_guard = Some(meow_common::register_self_bypass_hook(
+            Arc::clone(&registration) as Arc<dyn meow_common::SelfBypassHook>
+        ));
         let sockets =
             listener::InternalSockets::bind(config.enable_tcp, config.enable_udp, local.ipv6)?;
         let mut include_uid = local.include_uid.clone();
-        for user in &local.include_android_user {
-            // Android multi-user UID space: user * 100000 .. +99999.
-            let start = (*user as u64).saturating_mul(100_000);
-            include_uid.push(meow_config::ebpf_listener::EbpfUidRange {
-                start: start.min(u64::from(u32::MAX)) as u32,
-                end: (start + 99_999).min(u64::from(u32::MAX)) as u32,
-            });
-        }
+        include_uid.extend(
+            local
+                .include_android_user
+                .iter()
+                .map(|user| android_user_uid_range(*user)),
+        );
         let backend = Arc::new(backend::CgroupBackend::start(&backend::CgroupParams {
             config: local,
             enable_tcp: config.enable_tcp,
@@ -336,6 +388,17 @@ async fn start_linux(
             include_uid,
         })?);
         sockets.register_self_bypass(&backend);
+        registration.activate(backend.socket_bypass_map());
+        tracing::info!(
+            "ebpf listener {}: outbound self-bypass hook registered \
+             (cleanup={})",
+            cfg.name,
+            if backend.sock_release_attached {
+                "sock_release"
+            } else {
+                "lru_fallback"
+            }
+        );
         let ctx = Arc::new(listener::ListenerCtx {
             tunnel: tunnel.clone(),
             name: cfg.name.clone(),
@@ -418,6 +481,7 @@ async fn start_linux(
         name: cfg.name.clone(),
         inner: Some(Running {
             tasks,
+            self_bypass_guard,
             local: local_backend,
             shared: shared_backend,
             fakeip_icmp,
@@ -509,6 +573,14 @@ mod tests {
         assert!(validate(&cfg).is_err());
         cfg.config.local.as_mut().unwrap().dns_mode = EbpfDnsMode::Off;
         assert!(validate(&cfg).is_ok());
+    }
+
+    #[test]
+    fn android_user_uid_expansion() {
+        let range = android_user_uid_range(0);
+        assert_eq!((range.start, range.end), (0, 99_999));
+        let range = android_user_uid_range(10);
+        assert_eq!((range.start, range.end), (1_000_000, 1_099_999));
     }
 
     #[test]

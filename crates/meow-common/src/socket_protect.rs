@@ -23,6 +23,15 @@
 //! whose upstream sockets *are* protected) before falling back to the
 //! system resolver.
 //!
+//! A third hook lives here for the eBPF inbound: the self-bypass
+//! registry ([`register_self_bypass_hook`], GPL-3.0 port of
+//! liuran001/mihomo's dialer socket-protect registry). When the ebpf
+//! listener's local cgroup data plane is running, every outbound
+//! socket this module creates is registered by cookie in the bypass
+//! map before `connect()` / `bind()`, so meow's own dials are not
+//! re-captured by its cgroup hooks. Inactive (no ebpf listener) it is
+//! one atomic load and the plain fast paths are unchanged.
+//!
 //! The `SocketProtector` (raw-fd) hook is compiled only on Android and
 //! OpenHarmony (`target_env = "ohos"`) in production — the platforms whose
 //! VPN model demands it. OpenHarmony is fail-closed: without a protector
@@ -44,6 +53,7 @@ use tokio::net::{TcpStream, ToSocketAddrs, UdpSocket};
 
 mod dialer_opts;
 mod host_resolver;
+mod self_bypass;
 mod sys_dns_cache;
 mod tcp_brutal;
 #[cfg(test)]
@@ -54,6 +64,10 @@ pub use dialer_opts::*;
 use host_resolver::BOOTSTRAP_RESOLVER;
 pub use host_resolver::*;
 use host_resolver::{in_host_resolver, result_filter_ip_version, IN_HOST_RESOLVER};
+pub use self_bypass::{
+    apply_self_bypass, register_self_bypass_hook, self_bypass_active, SelfBypassHook,
+    SelfBypassHookGuard,
+};
 use sys_dns_cache::{sys_cache_evict, sys_cache_get, sys_cache_put};
 #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), all(test, unix)))]
 use tcp_brutal::brutal_carrier;
@@ -125,6 +139,10 @@ mod android {
             Domain::IPV6
         };
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        // eBPF self-bypass registration (cookie → bypass map) before
+        // connect, fail-closed like the protector: an unregistered
+        // socket would be captured by our own cgroup hooks.
+        super::apply_self_bypass(socket.as_raw_fd())?;
         protector.protect(socket.as_raw_fd())?;
         socket.set_nonblocking(true)?;
 
@@ -156,6 +174,7 @@ mod android {
             Domain::IPV6
         };
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        super::apply_self_bypass(socket.as_raw_fd())?;
         protector.protect(socket.as_raw_fd())?;
         socket.set_nonblocking(true)?;
         socket.bind(&local.into())?;
@@ -404,11 +423,22 @@ async fn connect_tcp_dial(addr: SocketAddr) -> io::Result<TcpStream> {
         io::ErrorKind::NotConnected,
         "OpenHarmony socket protector is not initialized",
     ));
+    // Android without a VPN protector but with an eBPF self-bypass hook
+    // (the ebpf listener running in-app, no VpnService): the socket
+    // must still be created here so its cookie can be registered
+    // before connect() — the plain-Tokio path only exposes the fd
+    // after the SYN the cgroup hook would capture.
+    #[cfg(target_os = "android")]
+    if self_bypass_active() {
+        return connect_tcp_self_bypass(addr).await;
+    }
     // TUN global-route loop avoidance (#375): when an outbound interface is
     // installed, bind the socket to it before connect() so the SYN already
     // takes the physical route past the TUN default routes. The resolved
     // dialer opts (mark/interface/tfo/mptcp — the live mark already folds
     // in through `dialer_opts()`) take the same socket2 path (issue #974).
+    // An active eBPF self-bypass hook takes it too, for the same
+    // fd-before-connect reason as Android above.
     #[cfg(all(
         not(target_env = "ohos"),
         any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -418,6 +448,7 @@ async fn connect_tcp_dial(addr: SocketAddr) -> io::Result<TcpStream> {
         if opts.needs_socket2()
             || (crate::outbound_iface::binds_peer(addr.ip())
                 && crate::outbound_iface::outbound_interface().is_some())
+            || (cfg!(target_os = "linux") && self_bypass_active())
         {
             return connect_tcp_with_opts(addr, &opts).await;
         }
@@ -466,9 +497,52 @@ async fn connect_tcp_with_opts(addr: SocketAddr, opts: &DialerOpts) -> io::Resul
     }
     warn_linux_only_skipped(opts, true);
     apply_interface_binding(&socket, domain, addr.ip(), opts)?;
+    // eBPF self-bypass: register the socket cookie before connect so
+    // the cgroup hooks let this dial through (fail-closed on error).
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        apply_self_bypass(socket.as_raw_fd())?;
+    }
     socket.set_nonblocking(true)?;
     let tokio_socket = tokio::net::TcpSocket::from_std_stream(socket.into());
     tokio_socket.connect(addr).await
+}
+
+/// Android dial path when no VPN protector is installed but an eBPF
+/// self-bypass hook is: create the socket, register its cookie, then
+/// connect. Dialer opts that need the socket2 path on desktop
+/// (interface-name) were already rejected above for Android; the
+/// Linux-only knobs warn-and-skip there too.
+#[cfg(target_os = "android")]
+async fn connect_tcp_self_bypass(addr: SocketAddr) -> io::Result<TcpStream> {
+    use std::os::fd::AsRawFd;
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    apply_self_bypass(socket.as_raw_fd())?;
+    socket.set_nonblocking(true)?;
+    let tokio_socket = tokio::net::TcpSocket::from_std_stream(socket.into());
+    tokio_socket.connect(addr).await
+}
+
+/// UDP counterpart of [`connect_tcp_self_bypass`].
+#[cfg(target_os = "android")]
+fn bind_udp_self_bypass(local: SocketAddr) -> io::Result<UdpSocket> {
+    use std::os::fd::AsRawFd;
+    let domain = if local.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    apply_self_bypass(socket.as_raw_fd())?;
+    socket.bind(&local.into())?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
 }
 
 /// Compatibility shim for [`connect_tcp_with_opts`] under the options in
@@ -1304,18 +1378,34 @@ async fn bind_udp_with_peer<A: ToSocketAddrs>(
         io::ErrorKind::NotConnected,
         "OpenHarmony socket protector is not initialized",
     ));
+    // Android without a VPN protector but with an eBPF self-bypass
+    // hook: same fd-before-bind requirement as `connect_tcp_dial`.
+    #[cfg(target_os = "android")]
+    if self_bypass_active() {
+        let resolved = tokio::net::lookup_host(local)
+            .await?
+            .next()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "bind_udp: no address resolved")
+            })?;
+        return bind_udp_self_bypass(resolved);
+    }
     // TUN global-route loop avoidance (#375): bind the socket to the
     // installed outbound interface before the local-address bind, mirroring
     // `connect_tcp` — so the first datagram already bypasses the TUN routes.
     // The resolved dialer opts (mark/interface; issue #974 — `tfo`/`mptcp`
-    // are TCP-only) take the same socket2 path.
+    // are TCP-only) take the same socket2 path, as does an active eBPF
+    // self-bypass hook (cookie registration before bind/first send).
     #[cfg(all(
         not(target_env = "ohos"),
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     ))]
     {
         let opts = dialer_opts();
-        if opts.needs_socket2() || crate::outbound_iface::outbound_interface().is_some() {
+        if opts.needs_socket2()
+            || crate::outbound_iface::outbound_interface().is_some()
+            || (cfg!(target_os = "linux") && self_bypass_active())
+        {
             let resolved = tokio::net::lookup_host(local)
                 .await?
                 .next()
@@ -1355,6 +1445,11 @@ fn bind_udp_with_opts(local: SocketAddr, peer: IpAddr, opts: &DialerOpts) -> io:
     }
     warn_linux_only_skipped(opts, false);
     apply_interface_binding(&socket, domain, peer, opts)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        apply_self_bypass(socket.as_raw_fd())?;
+    }
     socket.bind(&local.into())?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket.into())

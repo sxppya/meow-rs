@@ -11,19 +11,18 @@ use std::fs::File;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use aya::maps::{Map, MapData};
 use aya::programs::tc::{NlOptions, TcAttachOptions};
-use aya::programs::{
-    tc, CgroupAttachMode, CgroupSock, CgroupSockAddr, SchedClassifier, TcAttachType,
-};
+use aya::programs::{tc, CgroupSock, CgroupSockAddr, SchedClassifier, TcAttachType};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use meow_config::ebpf_listener::{EbpfLocalConfig, EbpfSharedConfig};
 use tracing::{info, warn};
 
 use super::abi::*;
 use super::elf_patch::{prepare_object, MapSpec};
+use super::netd;
 use super::objects;
 
 /// Turn a BPF-load/attach failure into an actionable message. The
@@ -405,9 +404,24 @@ pub(crate) struct CgroupParams<'a> {
 }
 
 pub(crate) struct CgroupBackend {
+    // Drop order is declaration order: attachments detach (and
+    // restore any displaced netd placeholder) while the program
+    // fds in `object` and the cgroup fd are still alive. Read only
+    // by drop, hence the allow.
+    #[allow(dead_code)]
+    attachments: Vec<netd::CgroupAttachment>,
     object: LoadedObject,
-    // Keeps the cgroup directory fd alive for the links' lifetime.
+    // Keeps the cgroup directory fd (and its flock) alive for the
+    // attachments' lifetime.
     _cgroup_dir: File,
+    /// `cgroup_socket_bypass` handle shared with the outbound
+    /// self-bypass hook (`SelfBypassRegistration`), so dialer-side
+    /// registration does not re-resolve the map per socket.
+    socket_bypass_map: Arc<RawMap>,
+    /// Whether the `sock_release` cleanup program attached. When it
+    /// did not, bypass entries age out of the LRU map instead
+    /// (upstream's `lru_fallback` cleanup mode).
+    pub(crate) sock_release_attached: bool,
 }
 
 impl CgroupBackend {
@@ -523,24 +537,53 @@ impl CgroupBackend {
             .map("cgroup_control")
             .put(&0u32.to_ne_bytes(), &control.to_bytes())?;
 
+        // Default attach target is the visible cgroup v2 root from
+        // mountinfo (upstream DetectCgroup2Root) — on Android that
+        // is the netd hierarchy root wherever the ROM mounted it.
         let cgroup_path = config
             .cgroup_path
             .clone()
+            .or_else(netd::detect_cgroup2_root)
             .unwrap_or_else(|| "/sys/fs/cgroup".to_string());
-        if config.cgroup_path.is_none()
-            && !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
+        if !std::path::Path::new(&cgroup_path)
+            .join("cgroup.controllers")
+            .exists()
         {
-            return Err(
-                "local cgroup eBPF: /sys/fs/cgroup is not a cgroup v2 hierarchy \
+            return Err(format!(
+                "local cgroup eBPF: {cgroup_path} is not a cgroup v2 hierarchy \
                  (no cgroup.controllers); set local.cgroup-path to the cgroup v2 \
-                 directory to attach to (on Android this is usually under \
-                 /sys/fs/cgroup with the netd hierarchy — netd takeover is not \
-                 ported, attach explicitly)"
-                    .into(),
-            );
+                 directory to attach to"
+            ));
         }
         let cgroup_dir = File::open(&cgroup_path)
             .map_err(|e| format!("local cgroup eBPF: open cgroup path {cgroup_path}: {e}"))?;
+        let cgroup_fd = cgroup_dir.as_fd().as_raw_fd();
+        // One local backend per cgroup (upstream additionally
+        // supports multi-instance slots; not ported). The flock
+        // makes stale-program reclaim safe: while we hold it, any
+        // sb_ebpf_* program on the hooks is a previous run's
+        // leftover, never a live peer's. If flock itself is
+        // unavailable we skip reclaim and let the attach chain's
+        // owner refusal speak.
+        // SAFETY: plain flock on our own fd.
+        let flock_ret = unsafe { libc::flock(cgroup_fd, libc::LOCK_EX | libc::LOCK_NB) };
+        let reclaim = if flock_ret == 0 {
+            true
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                return Err(format!(
+                    "local cgroup eBPF: the exclusive lock on {cgroup_path} is already \
+                     held, either by another active instance or by an earlier close \
+                     that did not finish"
+                ));
+            }
+            warn!(
+                "ebpf local: flock {cgroup_path}: {err}; \
+                 skipping stale-program reclaim"
+            );
+            false
+        };
 
         let suffix = if params.enable_tcp && !params.enable_udp {
             "_tcp"
@@ -569,45 +612,123 @@ impl CgroupBackend {
                 sock_addr_programs.push("sb_ebpf_urcv6_mapped_c".into());
             }
         }
-        for name in &sock_addr_programs {
-            let program: &mut CgroupSockAddr = object
-                .ebpf
-                .program_mut(name)
-                .ok_or_else(|| format!("cgroup BPF program {name} missing from object"))?
-                .try_into()
-                .map_err(|e| explain_bpf_error(&format!("cgroup BPF program {name}"), &e))?;
-            program
-                .load()
-                .map_err(|e| explain_bpf_error(&format!("load cgroup BPF program {name}"), &e))?;
-            program
-                .attach(cgroup_dir.as_fd(), CgroupAttachMode::AllowMultiple)
-                .map_err(|e| {
-                    explain_bpf_error(
-                        &format!("attach cgroup BPF program {name} to {cgroup_path}"),
-                        &e,
-                    )
-                })?;
-        }
-        if params.enable_udp {
-            // Best effort: sock_release only speeds UDP state cleanup
-            // (the LRU maps bound it otherwise). Some Android kernels
-            // reject this attach type while accepting the rest.
-            match attach_sock_release(&mut object, &cgroup_dir) {
-                Ok(()) => info!("ebpf local: sock_release cleanup hook attached"),
-                Err(e) => warn!(
-                    "ebpf local: sock_release hook unavailable ({e}); \
-                     UDP redirect state will age out through the LRU maps"
-                ),
+        // Reclaim a previous run's leftovers before attaching —
+        // including handing a netd placeholder back to a hook a
+        // crashed backend took over (see netd.rs). Hooks we are
+        // about to attach, plus sock_release.
+        if reclaim {
+            let mut hooks: Vec<u32> = sock_addr_programs
+                .iter()
+                .filter_map(|name| netd::attach_type_for_program(name))
+                .collect();
+            if params.enable_udp {
+                hooks.push(netd::ATTACH_INET_SOCK_RELEASE);
             }
+            hooks.sort_unstable();
+            hooks.dedup();
+            for hook in hooks {
+                netd::reclaim_stale_programs(cgroup_fd, hook).map_err(|e| {
+                    format!("local cgroup eBPF: reclaim stale programs on {cgroup_path}: {e}")
+                })?;
+            }
+        }
+        let mut attachments: Vec<netd::CgroupAttachment> = Vec::new();
+        let attach_all = |object: &mut LoadedObject,
+                          attachments: &mut Vec<netd::CgroupAttachment>|
+         -> Result<(), String> {
+            for name in &sock_addr_programs {
+                let program: &mut CgroupSockAddr = object
+                    .ebpf
+                    .program_mut(name)
+                    .ok_or_else(|| format!("cgroup BPF program {name} missing from object"))?
+                    .try_into()
+                    .map_err(|e| explain_bpf_error(&format!("cgroup BPF program {name}"), &e))?;
+                program.load().map_err(|e| {
+                    explain_bpf_error(&format!("load cgroup BPF program {name}"), &e)
+                })?;
+                let prog_fd = program
+                    .fd()
+                    .map_err(|e| explain_bpf_error(&format!("cgroup BPF program {name}"), &e))?
+                    .as_fd()
+                    .as_raw_fd();
+                let attach_type = netd::attach_type_for_program(name)
+                    .ok_or_else(|| format!("cgroup BPF program {name} has no known hook"))?;
+                let attachment = netd::attach_cgroup_program(cgroup_fd, name, prog_fd, attach_type)
+                    .map_err(|e| {
+                        format!(
+                            "attach cgroup BPF program {name} ({}) to {cgroup_path}: {e}",
+                            netd::hook_name(attach_type)
+                        )
+                    })?;
+                info!(
+                    "ebpf local: {name} attached to {} via {}",
+                    netd::hook_name(attach_type),
+                    attachment.mode().as_str()
+                );
+                attachments.push(attachment);
+            }
+            Ok(())
+        };
+        if let Err(e) = attach_all(&mut object, &mut attachments) {
+            // Roll back in reverse, restoring any displaced netd
+            // placeholder — a half-attached backend must not leave
+            // hooks taken over with no interception behind them.
+            while let Some(mut attachment) = attachments.pop() {
+                if let Err(detach_err) = attachment.detach() {
+                    warn!("ebpf local: rollback after attach failure: {detach_err}");
+                }
+            }
+            return Err(e);
+        }
+        // Best effort, attached regardless of enable_udp: sock_release
+        // deletes the socket's `cgroup_socket_bypass` entry (and UDP
+        // redirect state) when the socket dies. Outbound dials register
+        // a cookie per socket, TCP included, so without it entries only
+        // age out of the LRU map (upstream's `lru_fallback` cleanup).
+        // On Android 15+ the hook belongs to netd's accounting program
+        // and is never taken over, so refusal there is expected and
+        // degrades cleanup, never startup.
+        let sock_release_attached = match attach_sock_release(&mut object, cgroup_fd) {
+            Ok(attachment) => {
+                info!(
+                    "ebpf local: sock_release cleanup hook attached via {}",
+                    attachment.mode().as_str()
+                );
+                attachments.push(attachment);
+                true
+            }
+            Err(e) => {
+                warn!(
+                    "ebpf local: sock_release hook unavailable ({e}); \
+                     self-bypass and UDP redirect entries will age out \
+                     through the LRU maps"
+                );
+                false
+            }
+        };
+        let displaced: Vec<String> = attachments
+            .iter()
+            .filter_map(|attachment| attachment.displaced_hook())
+            .collect();
+        if !displaced.is_empty() {
+            warn!(
+                "ebpf local: cgroup hooks held exclusively by another program were \
+                 taken over and are handed back when this listener stops: {}",
+                displaced.join(", ")
+            );
         }
         info!(
             "ebpf local: cgroup programs attached to {cgroup_path} \
              (tcp={} udp={} ipv6={ipv6} listener_port={})",
             params.enable_tcp, params.enable_udp, params.listener_port
         );
+        let socket_bypass_map = object.map("cgroup_socket_bypass");
         Ok(Self {
+            attachments,
             object,
             _cgroup_dir: cgroup_dir,
+            socket_bypass_map,
+            sock_release_attached,
         })
     }
 
@@ -638,28 +759,164 @@ impl CgroupBackend {
 
     /// Register a socket as self-bypassed so its own traffic is never
     /// re-captured. Used for the internal listeners and DNS relay
-    /// sockets. Outbound proxy dials are *not* covered — meow has no
-    /// global dialer socket hook to register them through (see
-    /// `mod.rs`); that gap is the operator's to close with
-    /// exclude-uid / bypass rules until a hook exists.
+    /// sockets; warn-only because those sockets are already bound and
+    /// the private/host policy usually covers them anyway. Outbound
+    /// dials go through the fail-closed dialer hook instead (see
+    /// [`SelfBypassRegistration`]).
     pub(crate) fn register_self_bypass(&self, fd: BorrowedFd<'_>) {
-        match socket_cookie(fd) {
-            Ok(cookie) if cookie != 0 => {
-                let map = self.object.map("cgroup_socket_bypass");
-                if let Err(e) = map.update(
-                    &cookie.to_ne_bytes(),
-                    &SOCKET_METADATA_SELF_BYPASS.to_ne_bytes(),
-                ) {
-                    warn!("ebpf local: register self-bypass socket cookie: {e}");
+        if let Err(e) = register_socket_cookie(&self.socket_bypass_map, fd) {
+            warn!("ebpf local: register self-bypass socket: {e}");
+        }
+    }
+
+    /// The bypass map handle, for activating the outbound hook once
+    /// the backend (and its programs) are up.
+    pub(crate) fn socket_bypass_map(&self) -> Arc<RawMap> {
+        Arc::clone(&self.socket_bypass_map)
+    }
+}
+
+/// One `SO_COOKIE` read + one bypass-map update — upstream
+/// `SelfBypass.RegisterSocket` (`common/ebpf/self_bypass.go`, GPL-3.0).
+/// A zero cookie is an error, not a silent skip: the BPF side treats
+/// cookie 0 as never-bypassed, so registering it would pretend the
+/// socket is covered when it is not.
+fn register_socket_cookie(map: &RawMap, fd: BorrowedFd<'_>) -> io::Result<()> {
+    let cookie = socket_cookie(fd)?;
+    write_bypass_cookie(map, cookie)
+}
+
+fn write_bypass_cookie(map: &RawMap, cookie: u64) -> io::Result<()> {
+    if cookie == 0 {
+        return Err(io::Error::other(
+            "socket returned an empty eBPF self-bypass cookie",
+        ));
+    }
+    map.update(
+        &cookie.to_ne_bytes(),
+        &SOCKET_METADATA_SELF_BYPASS.to_ne_bytes(),
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("register eBPF self-bypass socket: {e}")))
+}
+
+/// Outbound self-bypass hook for one local-scope backend, registered
+/// with the process-wide dialer registry
+/// (`meow_common::register_self_bypass_hook`) *before* the cgroup
+/// programs attach — upstream's prepare-then-attach order
+/// (`listener/sing_ebpf/inbound.go` start). The bypass map only exists
+/// once the backend loads its object, so registrations that arrive in
+/// the startup window queue their cookies here and [`Self::activate`]
+/// flushes them into the real map; a socket dialed during startup is
+/// therefore covered by the same map the data plane checks, exactly
+/// like upstream's pre-created shared map. After activation this is a
+/// straight cookie→map write per socket.
+///
+/// Cleanup of map entries is the data plane's: `sock_release` deletes
+/// on socket death when attached, otherwise the LRU map ages entries
+/// out (see `CgroupBackend::sock_release_attached`).
+pub(crate) struct SelfBypassRegistration {
+    state: Mutex<SelfBypassState>,
+}
+
+enum SelfBypassState {
+    /// Backend not up yet: queue cookies (bounded; overflow fails the
+    /// dial closed rather than letting an unregistered socket out).
+    Pending(Vec<u64>),
+    /// Live map writer (cookie → bypass-map update). A closure so the
+    /// pending/flush state machine is unit-testable without a BPF map.
+    Active(CookieWriter),
+}
+
+type CookieWriter = Arc<dyn Fn(u64) -> io::Result<()> + Send + Sync>;
+
+/// Startup-window queue bound. The window is one backend start; a
+/// process dialing more than this many sockets inside it has bigger
+/// problems, and failing those dials closed beats looping them.
+const MAX_PENDING_BYPASS_COOKIES: usize = 65_536;
+
+impl SelfBypassRegistration {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(SelfBypassState::Pending(Vec::new())),
+        }
+    }
+
+    /// Point the hook at the live bypass map and flush queued
+    /// cookies. Flush failures are warned, not fatal: the queued
+    /// sockets are already connected (their dials succeeded under the
+    /// queue's promise), and the LRU/`sock_release` lifecycle bounds
+    /// any entry that did land.
+    pub(crate) fn activate(&self, map: Arc<RawMap>) {
+        let writer: CookieWriter = Arc::new(move |cookie| write_bypass_cookie(&map, cookie));
+        self.activate_with(&writer);
+    }
+
+    fn activate_with(&self, writer: &CookieWriter) {
+        let pending = {
+            let mut state = self.state.lock().expect("self-bypass state poisoned");
+            match std::mem::replace(&mut *state, SelfBypassState::Active(Arc::clone(writer))) {
+                SelfBypassState::Pending(cookies) => cookies,
+                SelfBypassState::Active(_) => Vec::new(),
+            }
+        };
+        if !pending.is_empty() {
+            info!(
+                "ebpf local: flushing {} queued self-bypass socket cookies",
+                pending.len()
+            );
+            for cookie in pending {
+                if let Err(e) = (**writer)(cookie) {
+                    warn!("ebpf local: flush queued self-bypass cookie: {e}");
                 }
             }
-            Ok(_) => warn!("ebpf local: internal socket has no cookie; self-bypass skipped"),
-            Err(e) => warn!("ebpf local: SO_COOKIE on internal socket: {e}"),
         }
     }
 }
 
-fn attach_sock_release(object: &mut LoadedObject, cgroup_dir: &File) -> Result<(), String> {
+impl meow_common::SelfBypassHook for SelfBypassRegistration {
+    fn register_socket(&self, fd: RawFd) -> io::Result<()> {
+        if fd < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "self-bypass registration on an invalid fd",
+            ));
+        }
+        // SAFETY: the dialer owns `fd` for the call's duration and
+        // only lends it for the cookie read.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+        let cookie = socket_cookie(borrowed)
+            .map_err(|e| io::Error::new(e.kind(), format!("read socket cookie: {e}")))?;
+        if cookie == 0 {
+            return Err(io::Error::other(
+                "socket returned an empty eBPF self-bypass cookie",
+            ));
+        }
+        // Clone the writer (or queue the cookie) under the lock; the
+        // map syscall itself runs unlocked.
+        let writer = {
+            let mut state = self.state.lock().expect("self-bypass state poisoned");
+            match &mut *state {
+                SelfBypassState::Active(writer) => Some(Arc::clone(writer)),
+                SelfBypassState::Pending(cookies) => {
+                    if cookies.len() >= MAX_PENDING_BYPASS_COOKIES {
+                        return Err(io::Error::other("eBPF self-bypass startup queue is full"));
+                    }
+                    cookies.push(cookie);
+                    None
+                }
+            }
+        };
+        match writer {
+            Some(writer) => writer(cookie),
+            None => Ok(()),
+        }
+    }
+}
+
+fn attach_sock_release(
+    object: &mut LoadedObject,
+    cgroup_fd: RawFd,
+) -> Result<netd::CgroupAttachment, String> {
     let program: &mut CgroupSock = object
         .ebpf
         .program_mut("sb_ebpf_rel_cookie")
@@ -667,10 +924,13 @@ fn attach_sock_release(object: &mut LoadedObject, cgroup_dir: &File) -> Result<(
         .try_into()
         .map_err(|e| explain_bpf_error("cgroup BPF program sb_ebpf_rel_cookie", &e))?;
     program.load().map_err(|e| e.to_string())?;
-    program
-        .attach(cgroup_dir.as_fd(), CgroupAttachMode::AllowMultiple)
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    let prog_fd = program.fd().map_err(|e| e.to_string())?.as_fd().as_raw_fd();
+    netd::attach_cgroup_program(
+        cgroup_fd,
+        "sb_ebpf_rel_cookie",
+        prog_fd,
+        netd::ATTACH_INET_SOCK_RELEASE,
+    )
 }
 
 pub(crate) struct SharedParams<'a> {
@@ -1264,5 +1524,74 @@ fn route_request(prefix: IpNet, add: bool) -> io::Result<()> {
                 };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod self_bypass_tests {
+    use super::*;
+    use meow_common::SelfBypassHook;
+    use std::os::fd::AsRawFd;
+
+    fn udp_socket() -> std::net::UdpSocket {
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap()
+    }
+
+    fn recording_writer() -> (CookieWriter, Arc<Mutex<Vec<u64>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        (
+            Arc::new(move |cookie| {
+                sink.lock().unwrap().push(cookie);
+                Ok(())
+            }),
+            seen,
+        )
+    }
+
+    #[test]
+    fn pending_cookies_flush_on_activate_then_write_through() {
+        let registration = SelfBypassRegistration::new();
+        let sock_a = udp_socket();
+        let sock_b = udp_socket();
+        // Startup window: dials succeed, cookies queue.
+        registration.register_socket(sock_a.as_raw_fd()).unwrap();
+        registration.register_socket(sock_b.as_raw_fd()).unwrap();
+
+        let (writer, seen) = recording_writer();
+        registration.activate_with(&writer);
+        let flushed = seen.lock().unwrap().clone();
+        assert_eq!(flushed.len(), 2);
+        assert!(flushed.iter().all(|cookie| *cookie != 0));
+        assert_ne!(flushed[0], flushed[1]);
+
+        // After activation: straight write-through, same cookie for
+        // the same socket (duplicate registration is idempotent at
+        // the map).
+        registration.register_socket(sock_a.as_raw_fd()).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[2], flushed[0]);
+    }
+
+    #[test]
+    fn pending_queue_overflow_fails_closed() {
+        let registration = SelfBypassRegistration::new();
+        {
+            let mut state = registration.state.lock().unwrap();
+            *state = SelfBypassState::Pending(vec![1; MAX_PENDING_BYPASS_COOKIES]);
+        }
+        let sock = udp_socket();
+        let err = registration.register_socket(sock.as_raw_fd()).unwrap_err();
+        assert!(err.to_string().contains("queue is full"), "{err}");
+    }
+
+    #[test]
+    fn bad_fd_is_an_error_not_a_silent_skip() {
+        let registration = SelfBypassRegistration::new();
+        let (writer, seen) = recording_writer();
+        registration.activate_with(&writer);
+        assert!(registration.register_socket(-1).is_err());
+        assert!(seen.lock().unwrap().is_empty());
     }
 }

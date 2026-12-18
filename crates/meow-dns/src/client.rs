@@ -2946,7 +2946,19 @@ async fn udp_exchange(
             SocketAddr::V4(_) => SocketAddr::from(([127, 0, 0, 1], 0)),
             SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
         };
-        UdpSocket::bind(local).await?
+        let sock = UdpSocket::bind(local).await?;
+        // This bind bypasses the dialer (see above), so offer the fd
+        // to the eBPF self-bypass hook explicitly, before connect:
+        // loopback is normally host-bypassed by the cgroup policy,
+        // but with `bypass-private-address: false` and our UID
+        // included the query would otherwise be captured. No-op when
+        // no ebpf listener is running.
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            meow_common::apply_self_bypass(sock.as_raw_fd())?;
+        }
+        sock
     } else {
         factory.bind_udp_for_peer(addr.ip()).await?
     };

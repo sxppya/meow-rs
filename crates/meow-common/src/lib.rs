@@ -116,6 +116,13 @@ pub use tcp_opts::{
 };
 // Host-resolver hook is cross-platform (iOS installs it without a protector).
 pub use socket_protect::{clear_host_resolver, host_resolver, set_host_resolver, HostResolver};
+// eBPF self-bypass hook registry (GPL-3.0 port; see
+// `socket_protect::self_bypass` and `docs/ebpf-port.md`). The dialer
+// integration is Linux/Android; the registry itself is cross-platform.
+pub use socket_protect::{
+    apply_self_bypass, register_self_bypass_hook, self_bypass_active, SelfBypassHook,
+    SelfBypassHookGuard,
+};
 // Socket protector is Android / OpenHarmony only (raw-fd `protect(fd)`).
 #[cfg(any(target_os = "android", target_env = "ohos"))]
 pub use socket_protect::{
