@@ -22,6 +22,5 @@ fn main() {
                 "cargo:rustc-link-search=native={ndk}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android"
             );
         }
-        println!("cargo:rustc-link-arg=-Wl,--as-needed");
     }
 }
