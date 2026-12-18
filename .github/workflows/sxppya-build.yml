@@ -1,0 +1,296 @@
+name: sxppya build (Android + OpenWrt)
+
+# sxppya fork only: bare binaries for the two device slots upstream does
+# not ship together —
+#   * aarch64-linux-android  -> BoxProxy core slot (Xiaomi 17 Max)
+#   * aarch64-unknown-linux-musl -> Nikki core slot (Redmi AX6000),
+#     plus ipks (upstream layout /usr/bin/meow and the Nikki layout
+#     /usr/libexec/mihomo, see packaging/openwrt/).
+# Upstream build.yml already covers aarch64-musl + ipk for releases;
+# this workflow exists so the fork can produce device artifacts from
+# sxppya branches without cutting a release. It never publishes.
+#
+# Toolchain pins mirror build.yml: rust channel from rust-toolchain.toml,
+# zig 0.13.0 + cargo-zigbuild 0.23.2 for the musl leg. The Android leg
+# uses the runner image's NDK (located at runtime, version reported in
+# the job summary) because boring-sys requires ANDROID_NDK_HOME and
+# drives BoringSSL's CMake with the NDK toolchain file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      features:
+        description: >-
+          Empty = default (full) feature set. Non-empty = comma list
+          passed as --no-default-features --features <list>
+          (see docs/packaging-sxppya.md for a candidate trimmed set).
+        required: false
+        type: string
+        default: ""
+  push:
+    branches:
+      - sxppya-compat
+      - "p4-*"
+
+permissions:
+  contents: read
+
+env:
+  FEATURES: ${{ inputs.features }}
+
+jobs:
+  android:
+    name: Android arm64 (aarch64-linux-android)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # The vendored BPF objects are binary and may be absent from the
+      # fork (text-only push channel); fetch the pinned liuran001 copies
+      # and verify hashes. No-op when the objects are already present.
+      - name: Fetch vendored eBPF objects (pinned liuran001)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=crates/meow-listener/assets/ebpf
+          base=https://raw.githubusercontent.com/liuran001/mihomo/319c9cd033d54082e13a4e715ba4448e9f336470/common/ebpf/internal/bpfgen
+          while read -r sha file; do
+            if [ ! -f "$dir/$file" ]; then
+              curl -fsSL --retry 3 -o "$dir/$file" "$base/$file"
+            fi
+            echo "$sha  $dir/$file" | sha256sum -c -
+          done <<'SUMS'
+          d69b0417840cef72749e2a5ecf94c5ff80e4f874ba748ce077143a342cb1345d  cgroup_bpfeb.o
+          fc5cd32382c5133a7db260135a6364c85ed47b9800ef8bd3ecc5b112b5a8961d  cgroup_bpfel.o
+          3a7bd70b42a0a37ccdc7b2d81c3a968a6963c2c54d4357dba4994a1f85a83553  fakeip_icmp_bpfeb.o
+          51ad649c4f86593b6adc9e8a941fcd5e39bb8c1410010de61758515313708b04  fakeip_icmp_bpfel.o
+          fdeff1add232b4bd22a672bc01b576ac50771a3dfb2d04cbb82ed3277dc0275a  shared_network_bpfeb.o
+          76b0088a63837d3d4d4b89b1cc48576b57b9e2410cf4b634364de0a5e63d3c5d  shared_network_bpfel.o
+          SUMS
+
+      - name: Validate features input
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${FEATURES}" ] && ! [[ "${FEATURES}" =~ ^[a-z0-9][a-z0-9,-]*$ ]]; then
+            echo "::error::features must be a comma list of feature names"
+            exit 1
+          fi
+
+      - name: Setup Rust toolchain (pinned channel + android target)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tc=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          if [ -z "$tc" ]; then
+            echo "::error::could not parse channel from rust-toolchain.toml"
+            exit 1
+          fi
+          rustup toolchain install "$tc" --profile minimal --no-self-update
+          rustup target add --toolchain "$tc" aarch64-linux-android
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          key: sxppya-android-${{ hashFiles('.cargo/config.toml') }}
+
+      - name: Locate Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            # Runner images preinstall several NDKs under the SDK.
+            ndk=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* 2>/dev/null | sort -V | tail -n1 || true)
+          fi
+          if [ -z "$ndk" ] || [ ! -d "$ndk/toolchains/llvm" ]; then
+            echo "::error::no Android NDK found on this runner image"
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "NDK: $ndk" >> "$GITHUB_STEP_SUMMARY"
+          grep -m1 Pkg.Revision "$ndk/source.properties" >> "$GITHUB_STEP_SUMMARY" || true
+          cmake --version | head -n1
+          ninja --version || true
+
+      - name: Build release binary (full feature set unless overridden)
+        shell: bash
+        env:
+          # API 24 floor: far below the target device (Android 17) and
+          # above boring-sys's own minimum (21). The versioned clang
+          # driver names encode the API level for cc/cmake/rustc alike.
+          API: "24"
+          # Same C unwind-table suppression .cargo/config.toml applies
+          # to the musl triples (panic=abort makes them dead weight).
+          CFLAGS_aarch64_linux_android: "-fno-unwind-tables -fno-asynchronous-unwind-tables"
+          CXXFLAGS_aarch64_linux_android: "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions"
+          # boring-sys builds BoringSSL with ANDROID_STL=c++_shared;
+          # libc++_shared.so is NOT an Android system library, so a
+          # bare core binary must not DT_NEEDED it. -static-libstdc++
+          # makes the final clang link pull libc++_static instead.
+          # The NEEDED check below verifies this actually took.
+          RUSTFLAGS: "-C link-arg=-static-libstdc++"
+        run: |
+          set -euo pipefail
+          llvm="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$llvm/aarch64-linux-android${API}-clang"
+          export CC_aarch64_linux_android="$llvm/aarch64-linux-android${API}-clang"
+          export CXX_aarch64_linux_android="$llvm/aarch64-linux-android${API}-clang++"
+          export AR_aarch64_linux_android="$llvm/llvm-ar"
+          export RANLIB_aarch64_linux_android="$llvm/llvm-ranlib"
+          if [ -n "${FEATURES}" ]; then
+            cargo build --release --locked --target aarch64-linux-android \
+              --no-default-features --features "${FEATURES}" --bin meow
+          else
+            cargo build --release --locked --target aarch64-linux-android --bin meow
+          fi
+
+      - name: Strip, linkage check, size + sha256 report
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          bin="target/aarch64-linux-android/release/meow"
+          mkdir -p dist
+          cp "$bin" dist/meow-android-arm64
+          # Profile already strips; strip again so the artifact is
+          # stripped even if the profile changes.
+          "$llvm/llvm-strip" dist/meow-android-arm64 || true
+          {
+            echo "## Android arm64"
+            echo '```'
+            file dist/meow-android-arm64
+            "$llvm/llvm-readelf" -d dist/meow-android-arm64 | grep -E 'NEEDED|SONAME' || true
+            ls -l dist/meow-android-arm64
+            echo "size_bytes=$(stat -c%s dist/meow-android-arm64)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if "$llvm/llvm-readelf" -d dist/meow-android-arm64 | grep -q 'libc++_shared'; then
+            echo "::warning::binary still DT_NEEDEDs libc++_shared.so; bundling it next to the binary (needs LD_LIBRARY_PATH or a same-dir loader setup on device — not a drop-in BoxProxy core)"
+            cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" dist/
+          fi
+          (cd dist && sha256sum meow-android-arm64 > meow-android-arm64.sha256 && cat meow-android-arm64.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meow-android-arm64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  openwrt:
+    name: OpenWrt aarch64 (musl static + ipk)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # The vendored BPF objects are binary and may be absent from the
+      # fork (text-only push channel); fetch the pinned liuran001 copies
+      # and verify hashes. No-op when the objects are already present.
+      - name: Fetch vendored eBPF objects (pinned liuran001)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=crates/meow-listener/assets/ebpf
+          base=https://raw.githubusercontent.com/liuran001/mihomo/319c9cd033d54082e13a4e715ba4448e9f336470/common/ebpf/internal/bpfgen
+          while read -r sha file; do
+            if [ ! -f "$dir/$file" ]; then
+              curl -fsSL --retry 3 -o "$dir/$file" "$base/$file"
+            fi
+            echo "$sha  $dir/$file" | sha256sum -c -
+          done <<'SUMS'
+          d69b0417840cef72749e2a5ecf94c5ff80e4f874ba748ce077143a342cb1345d  cgroup_bpfeb.o
+          fc5cd32382c5133a7db260135a6364c85ed47b9800ef8bd3ecc5b112b5a8961d  cgroup_bpfel.o
+          3a7bd70b42a0a37ccdc7b2d81c3a968a6963c2c54d4357dba4994a1f85a83553  fakeip_icmp_bpfeb.o
+          51ad649c4f86593b6adc9e8a941fcd5e39bb8c1410010de61758515313708b04  fakeip_icmp_bpfel.o
+          fdeff1add232b4bd22a672bc01b576ac50771a3dfb2d04cbb82ed3277dc0275a  shared_network_bpfeb.o
+          76b0088a63837d3d4d4b89b1cc48576b57b9e2410cf4b634364de0a5e63d3c5d  shared_network_bpfel.o
+          SUMS
+
+      - name: Validate features input
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${FEATURES}" ] && ! [[ "${FEATURES}" =~ ^[a-z0-9][a-z0-9,-]*$ ]]; then
+            echo "::error::features must be a comma list of feature names"
+            exit 1
+          fi
+
+      - name: Setup Rust toolchain (pinned channel + musl target)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tc=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          if [ -z "$tc" ]; then
+            echo "::error::could not parse channel from rust-toolchain.toml"
+            exit 1
+          fi
+          rustup toolchain install "$tc" --profile minimal --no-self-update
+          rustup target add --toolchain "$tc" aarch64-unknown-linux-musl
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          key: sxppya-openwrt-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
+
+      # Same pins as build.yml (see its comments for why).
+      - uses: mlugg/setup-zig@v1
+        with:
+          version: 0.13.0
+
+      - run: cargo install --locked cargo-zigbuild --version 0.23.2
+
+      - name: Build release binary (full feature set unless overridden)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${FEATURES}" ]; then
+            cargo zigbuild --release --locked --target aarch64-unknown-linux-musl \
+              --no-default-features --features "${FEATURES}" --bin meow
+          else
+            cargo zigbuild --release --locked --target aarch64-unknown-linux-musl --bin meow
+          fi
+
+      - name: Strip, size + sha256 report, package ipks
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/aarch64-unknown-linux-musl/release/meow"
+          mkdir -p dist
+          cp "$bin" dist/meow-openwrt-aarch64-musl
+          # Static musl ELF: host strip cannot be trusted on foreign
+          # arch in general; llvm-strip via zig objcopy is safe, and
+          # the profile already stripped — this is belt and braces.
+          zig objcopy --strip-all dist/meow-openwrt-aarch64-musl 2>/dev/null || true
+          {
+            echo "## OpenWrt aarch64 musl"
+            echo '```'
+            file dist/meow-openwrt-aarch64-musl
+            ls -l dist/meow-openwrt-aarch64-musl
+            echo "size_bytes=$(stat -c%s dist/meow-openwrt-aarch64-musl)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Package version: workspace version + short sha (fork build,
+          # not a release). ipk version syntax forbids '+'/'/'.
+          base=$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n1)
+          version="${base}-sxppya${GITHUB_SHA::7}"
+          # AX6000 (MT7986, Cortex-A53) arch label; the static binary
+          # itself is arch-label independent.
+          arch="aarch64_cortex-a53"
+          # Upstream layout: /usr/bin/meow + init/config (openwrt/).
+          bash openwrt/build-ipk.sh meow \
+            --binary "$bin" --version "${version}-1" --arch "$arch" --outdir dist
+          # Nikki layout: single file /usr/libexec/mihomo
+          # (packaging/openwrt/, read its README before installing).
+          bash packaging/openwrt/build-nikki-ipk.sh \
+            --binary "$bin" --version "${version}-1" --arch "$arch" --outdir dist
+          (cd dist && sha256sum meow-openwrt-aarch64-musl *.ipk > SHA256SUMS && cat SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meow-openwrt-aarch64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
