@@ -1112,7 +1112,15 @@ impl SharedBackend {
         let mut interfaces = Vec::new();
         for iface in &config.interface {
             if interface_index(iface).is_none() {
-                return Err(format!("shared eBPF: interface {iface} does not exist"));
+                // Hotspot/LAN interface may appear later (Android wlan2);
+                // liuran001 tolerates this. Skip for now; restart the
+                // core after enabling the hotspot to attach shared.
+                warn!(
+                    "ebpf shared: interface {iface} does not exist yet; \
+                     skipping shared interception on it (restart core \
+                     after the interface appears)"
+                );
+                continue;
             }
             if !config.allow_default_upstream && default_upstreams.contains(iface) {
                 warn!(
@@ -1124,11 +1132,16 @@ impl SharedBackend {
             interfaces.push(iface.clone());
         }
         if interfaces.is_empty() {
-            return Err(
-                "shared eBPF: every configured interface was skipped as the default \
-                 upstream (set shared.allow-default-upstream: true to intercept it anyway)"
-                    .into(),
+            warn!(
+                "ebpf shared: no interface available to attach (missing or \
+                 default upstream with allow-default-upstream=false); \
+                 shared interception inactive until core restart"
             );
+            return Ok(Self {
+                object,
+                interfaces,
+                route_localnet_restore: Vec::new(),
+            });
         }
 
         for name in ["singbox_shared_ingress", "singbox_shared_egress"] {
