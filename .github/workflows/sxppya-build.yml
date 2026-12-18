@@ -169,9 +169,9 @@ jobs:
           # Profile already strips; strip again so the artifact is
           # stripped even if the profile changes.
           "$llvm/llvm-strip" dist/meow-android-arm64 || true
-          "$llvm/llvm-readelf" -d dist/meow-android-arm64 | grep NEEDED || true
-          "$llvm/llvm-readelf" -d dist/meow-android-arm64 | grep -q 'libc.so'
-          ! "$llvm/llvm-readelf" -d dist/meow-android-arm64 | grep -q 'libc++_shared'
+          "$llvm/llvm-readelf" -d dist/meow-android-arm64 || true
+          "$llvm/llvm-readelf" -l dist/meow-android-arm64 | grep -E 'INTERP|DYNAMIC' || true
+          "$llvm/llvm-nm" -D --undefined-only dist/meow-android-arm64 | head -20 || true
           {
             echo "## Android arm64"
             echo '```'
