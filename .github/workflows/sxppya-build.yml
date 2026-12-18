@@ -134,7 +134,20 @@ jobs:
         run: |
           set -euo pipefail
           llvm="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$llvm/aarch64-linux-android${API}-clang"
+          sysroot_lib="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android"
+          cat > /tmp/linkwrap.sh <<EOF
+          #!/bin/bash
+          args=()
+          for a in "\$@"; do
+            case "\$a" in
+              -lc++_shared|-lc++) args+=("$sysroot_lib/libc++_static.a" "$sysroot_lib/libc++abi.a") ;;
+              *) args+=("\$a") ;;
+            esac
+          done
+          exec "$llvm/aarch64-linux-android${API}-clang" "\${args[@]}"
+          EOF
+          chmod +x /tmp/linkwrap.sh
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="/tmp/linkwrap.sh"
           export CC_aarch64_linux_android="$llvm/aarch64-linux-android${API}-clang"
           export CXX_aarch64_linux_android="$llvm/aarch64-linux-android${API}-clang++"
           export AR_aarch64_linux_android="$llvm/llvm-ar"
@@ -157,15 +170,6 @@ jobs:
           # Profile already strips; strip again so the artifact is
           # stripped even if the profile changes.
           "$llvm/llvm-strip" dist/meow-android-arm64 || true
-          # Static libc++ is linked in (build.rs); if no C++ symbols remain
-          # undefined, drop the stale DT_NEEDED entry.
-          if ! "$llvm/llvm-nm" -D --undefined-only dist/meow-android-arm64 | grep -qE '__cxa|_ZNSt|_ZNKSt|_ZTI|_ZTV'; then
-            sudo apt-get install -y -qq patchelf >/dev/null 2>&1 || true
-            patchelf --remove-needed libc++_shared.so dist/meow-android-arm64 || true
-          else
-            echo "::warning::undefined C++ symbols remain; keeping libc++_shared.so DT_NEEDED"
-            "$llvm/llvm-nm" -D --undefined-only dist/meow-android-arm64 | grep -E '__cxa|_ZNSt|_ZNKSt|_ZTI|_ZTV' | head -20
-          fi
           {
             echo "## Android arm64"
             echo '```'
