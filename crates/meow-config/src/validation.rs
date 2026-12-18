@@ -250,6 +250,9 @@ const VLESS_NODE_KEYS: &[&str] = &[
     "http-upgrade-opts",
     "xhttp-opts",
     "smux",
+    "packet-encoding",
+    "xudp",
+    "packet-addr",
     "mux",
 ];
 
@@ -429,6 +432,9 @@ const VMESS_NODE_KEYS: &[&str] = &[
     "ws-opts",
     "ech-opts",
     "smux",
+    "packet-encoding",
+    "xudp",
+    "packet-addr",
     "mux",
 ];
 

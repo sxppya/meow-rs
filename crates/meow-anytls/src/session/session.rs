@@ -2254,7 +2254,7 @@ impl Session {
                             }
                         } else {
                             drop(orphan);
-                            tracing::warn!(
+                            tracing::debug!(
                                 session_id = session_id,
                                 "[Session] Received SYNACK for unknown stream {}",
                                 frame.stream_id
@@ -2263,6 +2263,7 @@ impl Session {
                     } else {
                         let stream = self.streams.read().await.get(&frame.stream_id).cloned();
                         if let Some(stream) = stream {
+                            stream.mark_synack_seen();
                             tracing::debug!(
                                 session_id = session_id,
                                 "[Session] Stream {} SYNACK received (success) - stream is ready",
@@ -2286,7 +2287,10 @@ impl Session {
                                 let _ = tx.send(result);
                             }
                         } else {
-                            tracing::warn!(
+                            // Late SynAck for a stream already evicted
+                            // (probe timeout / local FIN): expected, not
+                            // a protocol error.
+                            tracing::debug!(
                                 session_id = session_id,
                                 "[Session] Received SYNACK for unknown stream {}",
                                 frame.stream_id
@@ -2355,9 +2359,17 @@ impl Session {
                 // immediately (issue #543). `notify_synack` no-ops once
                 // the SynAck landed.
                 if let Some(evicted) = evicted {
+                    // Same no-SynAck discard as the local-FIN path: do
+                    // not return a session whose stream the peer never
+                    // acknowledged (v2+ peer) to the pool.
+                    let synack_missing =
+                        self.peer_version.load(std::sync::atomic::Ordering::Relaxed) >= 2
+                            && !evicted.stream.synack_seen();
                     let close = evicted.dispatch(AnyTlsError::StreamClosed, false);
                     if let Some(callback) = close.owner_end {
-                        if let Some(commit) = close.local_fin {
+                        if synack_missing {
+                            callback(OwnerEnd::Discard);
+                        } else if let Some(commit) = close.local_fin {
                             // A crossing FIN does not prove the already queued
                             // local FIN failed or committed. Its frame token
                             // publishes that wire outcome exactly once; settle
@@ -3806,9 +3818,17 @@ impl Session {
                 }
             }
             for evicted in removed {
+                // A stream that ended before its SynAck (v2+ peer) leaves
+                // the peer possibly still dialing; returning the session
+                // to the pool makes the next open (sid >= 2) arm the 3s
+                // SYN watchdog against it and get the session killed.
+                // Discard instead so the next dial starts fresh.
+                let synack_missing = self.peer_version.load(std::sync::atomic::Ordering::Relaxed)
+                    >= 2
+                    && !evicted.stream.synack_seen();
                 let close = evicted.dispatch(AnyTlsError::StreamClosed, false);
                 if let Some(callback) = close.owner_end {
-                    let kind = if result.is_ok() {
+                    let kind = if result.is_ok() && !synack_missing {
                         OwnerEnd::LocalFinCommitted
                     } else {
                         OwnerEnd::Discard

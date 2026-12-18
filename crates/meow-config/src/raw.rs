@@ -2071,6 +2071,21 @@ pub struct RawDns {
     /// downgrade (ADR-0002 Class A).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_h3: Option<bool>,
+    /// mihomo `dns.ipv6`: ANDed with the top-level `ipv6` (see
+    /// `effective_dns_ipv6`). Unset keeps the top-level value alone —
+    /// a deliberate divergence from Go's default-false, so configs
+    /// that only set top-level `ipv6: true` keep AAAA resolution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<bool>,
+    /// mihomo `dns.cache-algorithm` (`arc`/`lru`). Only the LRU cache
+    /// is implemented; `arc` warns once at load and falls back to it
+    /// (eviction policy only, no correctness difference).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_algorithm: Option<String>,
+    /// mihomo `dns.cache-max-size`. Accepted; the cache capacity is
+    /// fixed internally today.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_max_size: Option<u64>,
     /// Unmodelled keys — warned on by `validation` (issue #974).
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,

@@ -81,7 +81,7 @@ async fn parse_dns_with_system_hosts(
                 DnsMode::Normal,
                 hosts,
                 use_hosts,
-                crate::effective_ipv6(raw.ipv6),
+                crate::effective_dns_ipv6(raw),
             );
             let resolver = Arc::new(resolver);
             return Ok(DnsConfig {
@@ -99,6 +99,9 @@ async fn parse_dns_with_system_hosts(
         }
     };
 
+    if dns.cache_algorithm.as_deref() == Some("arc") {
+        warn!("dns.cache-algorithm: arc is not implemented; using the LRU cache");
+    }
     let exclusive = dns.nameserver_policy_exclusive.unwrap_or(true);
     let use_hosts = dns.use_hosts.unwrap_or(true);
     let use_system_hosts = dns.use_system_hosts.unwrap_or(true);
@@ -439,7 +442,7 @@ async fn parse_dns_with_system_hosts(
             DnsMode::Normal,
             Arc::clone(&hosts),
             use_hosts,
-            crate::effective_ipv6(raw.ipv6),
+            crate::effective_dns_ipv6(raw),
             proxy_policy,
             None,
             proxy_registry,
@@ -555,7 +558,7 @@ async fn parse_dns_with_system_hosts(
             DnsMode::Normal,
             Arc::clone(&hosts),
             use_hosts,
-            crate::effective_ipv6(raw.ipv6),
+            crate::effective_dns_ipv6(raw),
             direct_policy,
             None,
             proxy_registry,
@@ -589,7 +592,7 @@ async fn parse_dns_with_system_hosts(
         mode,
         hosts,
         use_hosts,
-        crate::effective_ipv6(raw.ipv6),
+        crate::effective_dns_ipv6(raw),
         policy,
         fallback_filter,
         proxy_registry,
@@ -614,7 +617,7 @@ async fn parse_dns_with_system_hosts(
             let prefix: ipnet::Ipv6Net = range.parse().map_err(|e| {
                 anyhow::anyhow!("dns.fake-ip-range6 '{range}' is not a valid IPv6 CIDR: {e}")
             })?;
-            if !crate::effective_ipv6(raw.ipv6) {
+            if !crate::effective_dns_ipv6(raw) {
                 warn!(
                     "dns.fake-ip-range6 is set but 'ipv6' is disabled — the \
                      pool installs yet AAAA queries never consult it"

@@ -2961,6 +2961,30 @@ fn ws_max_early_data(ws_opts: Option<&serde_json::Value>) -> usize {
 ///   which can silently reinterpret the value; quote it to preserve the
 ///   literal digits
 #[cfg(feature = "vless")]
+/// mihomo `packet-encoding` (vless/vmess UDP encapsulation): `xudp` is
+/// what the vision UDP path already speaks and the default elsewhere,
+/// so it is accepted silently. `packetaddr`/`packet` (magic-address
+/// encapsulation) is not implemented; warn once per process and fall
+/// back to the plain UDP relay instead of one unknown-key line per node.
+fn note_packet_encoding(config: &HashMap<String, serde_json::Value>) {
+    let packetaddr = matches!(
+        config.get("packet-encoding").and_then(|v| v.as_str()),
+        Some("packetaddr" | "packet")
+    ) || config
+        .get("packet-addr")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if packetaddr {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "packet-encoding: packetaddr is not implemented; \
+                 UDP relays fall back to the plain encapsulation"
+            );
+        });
+    }
+}
+
 fn parse_vless(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
@@ -2993,6 +3017,7 @@ fn parse_vless(
         .get("udp")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    note_packet_encoding(config);
     let tls = config
         .get("tls")
         .and_then(serde_json::Value::as_bool)
@@ -3146,15 +3171,23 @@ fn parse_vless(
     // ── mux: sing-mux compatible connection multiplexing ─────────────────
     // Parsed after adapter construction below — see the `with_mux` call.
 
-    // ── Warn: Vision + UDP (Class B) ─────────────────────────────────────
+    // ── Vision + UDP ─────────────────────────────────────────────────────
+    // With `mux` + `vless-vision` compiled in (the default), UDP riding a
+    // per-association Mux.Cool substream is the normal upstream-matching
+    // path, not a degradation — debug only, so a provider full of vision
+    // nodes does not emit one warning per node per refresh. Without
+    // `mux` the node really reports `udp: false`, which stays a warning.
     if flow == Some(VlessFlow::XtlsRprxVision) && udp {
+        #[cfg(all(feature = "mux", feature = "vless-vision"))]
+        tracing::debug!(
+            proxy = %name,
+            "flow: xtls-rprx-vision UDP rides a per-association Mux.Cool substream"
+        );
+        #[cfg(not(all(feature = "mux", feature = "vless-vision")))]
         tracing::warn!(
             proxy = %name,
-            "flow: xtls-rprx-vision applies to TCP only; UDP relays on \
-             this proxy ride a per-association Mux.Cool substream carrying \
-             the flow addon (as upstream clients do — strict servers reject \
-             a bare Cmd::Udp on vision accounts). Without the `mux` feature \
-             this node reports `udp: false`. (Class B divergence)"
+            "flow: xtls-rprx-vision applies to TCP only; without the `mux` \
+             feature this node reports `udp: false`. (Class B divergence)"
         );
     }
 
@@ -4542,6 +4575,7 @@ fn parse_vmess(
         );
     }
 
+    note_packet_encoding(config);
     let cipher_str = config
         .get("cipher")
         .and_then(|v| v.as_str())

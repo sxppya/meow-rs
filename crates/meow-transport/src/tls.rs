@@ -319,6 +319,17 @@ pub struct TlsLayer {
     fingerprint: Option<String>,
 }
 
+fn skip_cert_verify_first_seen(sni: Option<&str>) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Option<String>>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut seen = seen.lock().expect("skip-cert-verify set poisoned");
+    if seen.len() >= 256 {
+        return false;
+    }
+    seen.insert(sni.map(str::to_string))
+}
+
 impl TlsLayer {
     /// Construct a `TlsLayer` from the given configuration.
     ///
@@ -379,14 +390,16 @@ impl TlsLayer {
             });
         }
 
-        // Warn at construction, once per proxy — the backend stays silent so
-        // a lazily-built (and cached) SSL_CTX doesn't swallow the warning
-        // for later proxies sharing it.
-        if config.skip_cert_verify {
+        // Warn at construction, once per SNI per process — providers
+        // rebuild dozens of proxies sharing one SNI on every refresh,
+        // and one line per proxy floods the log. Distinct SNIs still
+        // each surface once.
+        if config.skip_cert_verify && skip_cert_verify_first_seen(config.sni.as_deref()) {
             warn!(
                 sni = ?config.sni,
                 "skip-cert-verify=true: TLS certificate verification is disabled; \
-                 the connection is NOT authenticated against a trusted CA"
+                 the connection is NOT authenticated against a trusted CA \
+                 (further proxies with this SNI suppressed)"
             );
         }
 

@@ -148,9 +148,12 @@ impl RealityTlsLayer {
             ));
         }
         if config.skip_cert_verify {
-            tracing::warn!(
-                "skip-cert-verify=true is ignored for Reality TLS; Reality HMAC authentication is still required"
-            );
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "skip-cert-verify=true is ignored for Reality TLS; Reality HMAC authentication is still required"
+                );
+            });
         }
         if config.verify_name.is_some() {
             tracing::warn!(

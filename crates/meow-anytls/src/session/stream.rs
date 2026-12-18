@@ -975,6 +975,12 @@ pub struct Stream {
     write_state: Arc<Mutex<WriteState>>,
     close_notify: Notify,
     synack_tx: Mutex<Option<oneshot::Sender<Result<()>>>>,
+    /// Set when the peer's SynAck for this stream arrives. A pooled
+    /// session whose stream ended without one must not be reused: the
+    /// peer may still be dialing the destination, and the next stream
+    /// (sid >= 2) would arm the 3s SYN watchdog against a session whose
+    /// control plane is already behind, killing it mid-probe.
+    synack_seen: std::sync::atomic::AtomicBool,
     /// Write-only bookkeeping — upstream parity for `closeErr`.
     close_error: Mutex<Option<AnyTlsError>>,
     /// Operation state for the exclusive `AsyncRead`/`AsyncWrite` impl on a
@@ -1035,6 +1041,7 @@ impl Stream {
             })),
             close_notify: Notify::new(),
             synack_tx: Mutex::new(synack_tx),
+            synack_seen: std::sync::atomic::AtomicBool::new(false),
             close_error: Mutex::new(None),
             read: ReadHandleState::new(Arc::clone(&readiness)),
             write: WriteHandleState::default(),
@@ -1052,6 +1059,15 @@ impl Stream {
         if let Some(tx) = self.take_synack_sender() {
             let _ = tx.send(result);
         }
+    }
+
+    pub(crate) fn mark_synack_seen(&self) {
+        self.synack_seen
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn synack_seen(&self) -> bool {
+        self.synack_seen.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn take_synack_sender(&self) -> Option<oneshot::Sender<Result<()>>> {

@@ -201,6 +201,14 @@ pub fn effective_ipv6(raw_ipv6: Option<bool>) -> bool {
     raw_ipv6.unwrap_or(false)
 }
 
+/// Effective IPv6 for DNS resolution: top-level `ipv6` AND `dns.ipv6`
+/// (mihomo parity), except an unset `dns.ipv6` counts as true so
+/// existing top-level-only configs keep their AAAA behaviour.
+pub fn effective_dns_ipv6(raw: &raw::RawConfig) -> bool {
+    effective_ipv6(raw.ipv6)
+        && raw.dns.as_ref().and_then(|d| d.ipv6).unwrap_or(true)
+}
+
 /// The effective `tcp-concurrent` of a config whose key is unset — one
 /// helper so startup install, `GeneralConfig`, `GET /configs` and PUT
 /// commit can never disagree. Defaults to **`true`**: omission preserves
@@ -2454,17 +2462,47 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
 
 /// Top-level keys whose value defines a YAML anchor (`P: &P ...`) — the
 /// operator's anchor-holder keys. The parsed tree drops anchor
-/// information, so this scans the source text: only unindented
-/// `key: &anchor` lines count, which keeps a plain scalar that merely
-/// contains `&` (or an indented anchor inside a real section) from
-/// suppressing a genuine unknown-key warning.
+/// information, so this scans the source text: an unindented
+/// `key: &anchor` line, or an anchor defined inside the key's indented
+/// block (the nested `rule-anchor:` holder form), counts. A plain
+/// scalar that merely contains `&` does not.
 fn scan_top_level_anchor_keys(content: &str) -> Vec<String> {
-    let mut keys = Vec::new();
+    fn anchor_name_len(anchor: &str) -> usize {
+        anchor
+            .find(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | '[' | ']' | ','))
+            .unwrap_or(anchor.len())
+    }
+    let mut keys: Vec<String> = Vec::new();
+    // The top-level key whose indented block we are inside, if any.
+    // Anchor holders are commonly nested (`rule-anchor:\n  domain:
+    // &domain {...}`), so an anchor definition anywhere in the block
+    // marks the holder — not only the same-line `key: &anchor` form.
+    let mut current: Option<String> = None;
     for line in content.lines() {
-        if line.starts_with([' ', '\t', '#', '-']) || line.trim().is_empty() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            if let Some(holder) = &current {
+                let trimmed = line.trim_start();
+                let defines_anchor = trimmed
+                    .split_once(": &")
+                    .is_some_and(|(_, a)| anchor_name_len(a) > 0)
+                    || trimmed
+                        .strip_prefix("- &")
+                        .is_some_and(|a| anchor_name_len(a) > 0);
+                if defines_anchor && !keys.contains(holder) {
+                    keys.push(holder.clone());
+                }
+            }
+            continue;
+        }
+        if line.starts_with('-') {
+            current = None;
             continue;
         }
         let Some((key, rest)) = line.split_once(':') else {
+            current = None;
             continue;
         };
         let key = key.trim();
@@ -2474,15 +2512,13 @@ fn scan_top_level_anchor_keys(content: &str) -> Vec<String> {
                 '\'',
             ])
         {
+            current = None;
             continue;
         }
+        current = Some(key.to_string());
         let rest = rest.trim_start();
         if let Some(anchor) = rest.strip_prefix('&') {
-            // Anchor name runs to the next whitespace / flow delimiter.
-            let name_len = anchor
-                .find(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | '[' | ']' | ','))
-                .unwrap_or(anchor.len());
-            if name_len > 0 {
+            if anchor_name_len(anchor) > 0 && !keys.iter().any(|k| k == key) {
                 keys.push(key.to_string());
             }
         }

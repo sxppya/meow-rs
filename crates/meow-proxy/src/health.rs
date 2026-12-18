@@ -119,7 +119,11 @@ async fn url_test_with(
     // the slow node mihomo reports, not a `Timeout`.
     let deadline = tokio::time::Instant::now() + timeout;
     let fut = probe_once(adapter, metadata, parsed, ranges, unified, deadline);
-    match tokio::time::timeout(timeout, fut).await {
+    // Run under the dial deadline (not a bare timeout) so the outbound
+    // dialer sees the budget: candidate connects then stagger/slice
+    // across address families instead of one blackholed AAAA eating
+    // the whole probe serially.
+    match meow_common::dial::with_dial_deadline(deadline, fut).await {
         Ok(Ok(second)) => {
             let delay = second
                 .unwrap_or(start)
@@ -960,10 +964,21 @@ async fn probe_once(
             .connect(Box::new(conn))
             .await
             .map_err(|e| format!("tls: {e}"))?;
-        check_maybe_twice(tls, &parsed, &ranges, unified, deadline).await
+        check_maybe_twice(tls, adapter.name(), &parsed, &ranges, unified, deadline).await
     } else {
-        check_maybe_twice(conn, &parsed, &ranges, unified, deadline).await
+        check_maybe_twice(conn, adapter.name(), &parsed, &ranges, unified, deadline).await
     }
+}
+
+fn unified_fallback_first_seen(proxy_name: &str) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut seen = seen.lock().expect("unified fallback set poisoned");
+    if seen.len() >= 512 {
+        return false;
+    }
+    seen.insert(proxy_name.to_string())
 }
 
 /// One `GET` — or, for `unified-delay`, two keep-alive `HEAD`s as mihomo
@@ -974,6 +989,7 @@ async fn probe_once(
 /// with the full measurement.
 async fn check_maybe_twice<S>(
     mut stream: S,
+    proxy_name: &str,
     parsed: &ParsedUrl,
     ranges: &[(u16, u16)],
     unified: bool,
@@ -1018,7 +1034,17 @@ where
     match warm {
         Ok(status) => check_status(status, ranges).map(|()| Some(second)),
         Err(e) => {
-            warn!("url_test: unified-delay {e}; falling back to the first measurement");
+            // Warn once per proxy: a node whose transport cannot carry
+            // the warm second request (e.g. vision DIRECT over an
+            // encryption layer) fails it on every sweep, and repeating
+            // the same line each round only floods the log. The probe
+            // result is unaffected (first measurement is kept).
+            if unified_fallback_first_seen(proxy_name) {
+                warn!(
+                    "{proxy_name} url_test: unified-delay {e}; \
+                     falling back to the first measurement (further occurrences suppressed)"
+                );
+            }
             check_status(first, ranges).map(|()| None)
         }
     }
@@ -1338,6 +1364,7 @@ mod tests {
             });
             let got = check_maybe_twice(
                 client,
+                "test",
                 &parsed,
                 &ranges,
                 true,
@@ -1385,6 +1412,7 @@ mod tests {
             });
             let warm = check_maybe_twice(
                 client,
+                "test",
                 &parsed,
                 &ranges,
                 true,
