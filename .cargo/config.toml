@@ -37,9 +37,7 @@ CXXFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwin
 # but armv7 lowers atomics in hardware and Zig's glibc sysroot ships no libatomic.so.
 DEP_ATOMIC = "c"
 
-# Android bare-core binary must not DT_NEEDED libc++_shared.so (not a
-# system library; BoxProxy core slot has no loader path for it).
-# -static-libstdc++ (workflow RUSTFLAGS) pulls libc++_static.a, and
-# --as-needed drops the now-unreferenced -lc++_shared boring-sys emits.
-[target.aarch64-linux-android]
-rustflags = ["-C", "link-arg=-Wl,--as-needed"]
+# Android bare-core binary must not DT_NEEDED libc++_shared.so: the
+# workflow linker wrapper rewrites -lc++ to the static archives.
+# Do NOT add --as-needed here: placed before the objects it drops
+# libc/libdl/libm DT_NEEDED entries and the binary segfaults at startup.
