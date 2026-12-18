@@ -170,6 +170,8 @@ jobs:
           # stripped even if the profile changes.
           "$llvm/llvm-strip" dist/meow-android-arm64 || true
           "$llvm/llvm-readelf" -d dist/meow-android-arm64 | grep NEEDED || true
+          "$llvm/llvm-readelf" -d dist/meow-android-arm64 | grep -q 'libc.so'
+          ! "$llvm/llvm-readelf" -d dist/meow-android-arm64 | grep -q 'libc++_shared'
           {
             echo "## Android arm64"
             echo '```'
@@ -206,7 +208,7 @@ jobs:
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
+          sudo udevadm trigger --name-match=kvm || true
       - uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
