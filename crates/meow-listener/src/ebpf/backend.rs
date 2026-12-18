@@ -374,7 +374,9 @@ pub(crate) fn socket_cookie(fd: BorrowedFd<'_>) -> io::Result<u64> {
         libc::getsockopt(
             fd.as_raw_fd(),
             libc::SOL_SOCKET,
-            libc::SO_COOKIE,
+            // libc crate omits SO_COOKIE on Android; value is 57 on
+            // all Linux/Android architectures.
+            57,
             (&mut cookie as *mut u64).cast(),
             &mut len,
         )

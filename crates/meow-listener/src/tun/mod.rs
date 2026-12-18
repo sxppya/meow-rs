@@ -597,6 +597,18 @@ impl TunListener {
             // warn-and-retry.
             let offload = cfg!(target_os = "linux") && cfg.stack == TunStack::System;
             match tokio::task::spawn_blocking(move || -> io::Result<(tun_rs::AsyncDevice, u32)> {
+                #[cfg(target_os = "android")]
+                {
+                    // tun-rs has no DeviceBuilder on Android; TUN inbound
+                    // is unsupported there (ebpf capture is the path).
+                    let _ = (mtu, addr, prefix, inet6, name_for_closure, offload);
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "tun inbound is not supported on Android",
+                    ));
+                }
+                #[cfg(not(target_os = "android"))]
+                {
                 let make = |offload: bool| {
                 let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
                 // The system stack takes TSO/GRO aggregates: one NAT
@@ -667,13 +679,21 @@ impl TunListener {
                     inet6,
                 )?;
                 Ok((device, if_index))
+                }
             })
             .await
             {
                 Ok(Ok((d, idx))) => {
-                    dev_name = d
-                        .name()
-                        .unwrap_or_else(|_| name.clone().unwrap_or_default());
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        dev_name = d
+                            .name()
+                            .unwrap_or_else(|_| name.clone().unwrap_or_default());
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        dev_name = name.clone().unwrap_or_default();
+                    }
                     used_addr = addr;
                     used_addr6 = inet6.map(|net| net.addr());
                     device = Some(d);
