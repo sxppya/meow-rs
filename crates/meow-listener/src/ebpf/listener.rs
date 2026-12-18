@@ -258,7 +258,7 @@ fn recvmsg_pktinfo(fd: RawFd, buf: &mut [u8], v6: bool) -> io::Result<(usize, So
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = control.len();
+    msg.msg_controllen = control.len() as _;
     let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
     if n < 0 {
         return Err(io::Error::last_os_error());
@@ -313,7 +313,7 @@ fn sendmsg_pktinfo(fd: RawFd, payload: &[u8], token: IpAddr, client: SocketAddr)
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = control.len();
+    msg.msg_controllen = control.len() as _;
     // SAFETY: control buffer is large enough for one pktinfo cmsg.
     unsafe {
         let cmsg = libc::CMSG_FIRSTHDR(&msg);
@@ -325,25 +325,25 @@ fn sendmsg_pktinfo(fd: RawFd, payload: &[u8], token: IpAddr, client: SocketAddr)
                 (*cmsg).cmsg_level = libc::IPPROTO_IP;
                 (*cmsg).cmsg_type = libc::IP_PKTINFO;
                 (*cmsg).cmsg_len =
-                    libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as usize;
+                    libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
                 let pktinfo = &mut *(libc::CMSG_DATA(cmsg) as *mut libc::in_pktinfo);
                 pktinfo.ipi_ifindex = 0;
                 // ipi_spec_dst is the source address on send.
                 pktinfo.ipi_spec_dst.s_addr = u32::from_ne_bytes(v4.octets());
                 pktinfo.ipi_addr.s_addr = 0;
                 msg.msg_controllen =
-                    libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32) as usize;
+                    libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
             }
             IpAddr::V6(v6) => {
                 (*cmsg).cmsg_level = libc::IPPROTO_IPV6;
                 (*cmsg).cmsg_type = libc::IPV6_PKTINFO;
                 (*cmsg).cmsg_len =
-                    libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as usize;
+                    libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as _;
                 let pktinfo = &mut *(libc::CMSG_DATA(cmsg) as *mut libc::in6_pktinfo);
                 pktinfo.ipi6_addr.s6_addr = v6.octets();
                 pktinfo.ipi6_ifindex = 0;
                 msg.msg_controllen =
-                    libc::CMSG_SPACE(std::mem::size_of::<libc::in6_pktinfo>() as u32) as usize;
+                    libc::CMSG_SPACE(std::mem::size_of::<libc::in6_pktinfo>() as u32) as _;
             }
         }
         let n = libc::sendmsg(fd, &msg, 0);

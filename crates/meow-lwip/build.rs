@@ -138,6 +138,16 @@ fn generate_lwip_bindings() {
     if let Some(sdk_include_path) = sdk_include_path {
         builder = builder.clang_arg(format!("-I{}", sdk_include_path));
     }
+    if os == "android" {
+        // bindgen's libclang otherwise reads host glibc headers and dies
+        // on bits/wordsize.h; point it at the NDK sysroot instead.
+        if let Ok(ndk) = env::var("ANDROID_NDK_HOME").or_else(|_| env::var("ANDROID_NDK_ROOT")) {
+            let sysroot = format!("{ndk}/toolchains/llvm/prebuilt/linux-x86_64/sysroot");
+            builder = builder
+                .clang_arg(format!("--sysroot={sysroot}"))
+                .clang_arg(format!("--target={arch}-linux-android24"));
+        }
+    }
 
     if os == "windows" {
         builder = builder.size_t_is_usize(false);
