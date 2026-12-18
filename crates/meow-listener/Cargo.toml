@@ -133,7 +133,6 @@ smol_str = { workspace = true }
 tun-rs = { workspace = true, optional = true }
 lwip = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
-route_manager = { workspace = true, optional = true }
 meow-dns = { workspace = true, optional = true }
 ipnet = { workspace = true, optional = true }
 # listener-wireguard: vendored boringtun noise (responder side) + the
@@ -202,6 +201,11 @@ tempfile = { workspace = true }
 
 # listener-tun: the Wintun adapter's addresses are assigned through IP
 # Helper (`tun/windows_device.rs`) so they come up Preferred, not tentative.
+# route_manager has no Android/Linux backend (only macOS/Windows route
+# control is used); keep it off other targets so Android builds compile.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+route_manager = { workspace = true, optional = true }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { workspace = true, optional = true, features = [
     "Win32_Foundation",
