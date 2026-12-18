@@ -1,3 +1,52 @@
+// Android: static libc++ covers everything except __cxa_guard_* (the
+// NDK static archives leave them to the shared runtime). Provide the
+// Itanium guard ABI ourselves so the bare core needs no libc++_shared.so.
+// Guard layout: byte 0 = initialized flag, byte 1 = in-progress flag.
+#[cfg(target_os = "android")]
+mod cxa_guard {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::time::Duration;
+
+    #[no_mangle]
+    pub extern "C" fn __cxa_guard_acquire(guard: *mut u64) -> i32 {
+        let bytes = guard.cast::<AtomicU8>();
+        // SAFETY: guard points to a zero-initialized 8-byte object.
+        let (done, busy) = unsafe { (&*bytes, &*bytes.add(1)) };
+        loop {
+            if done.load(Ordering::Acquire) != 0 {
+                return 0;
+            }
+            if busy
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if done.load(Ordering::Acquire) != 0 {
+                    busy.store(0, Ordering::Release);
+                    return 0;
+                }
+                return 1;
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn __cxa_guard_release(guard: *mut u64) {
+        let bytes = guard.cast::<AtomicU8>();
+        // SAFETY: same guard object as acquire.
+        let (done, busy) = unsafe { (&*bytes, &*bytes.add(1)) };
+        done.store(1, Ordering::Release);
+        busy.store(0, Ordering::Release);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn __cxa_guard_abort(guard: *mut u64) {
+        let bytes = guard.cast::<AtomicU8>();
+        // SAFETY: same guard object as acquire.
+        unsafe { &*bytes.add(1) }.store(0, Ordering::Release);
+    }
+}
+
 // dhat heap profiling — only active when compiled with --features dhat-heap.
 // The profiler writes dh_out.json on process exit; parse with dhat-viewer.
 #[cfg(feature = "dhat-heap")]
