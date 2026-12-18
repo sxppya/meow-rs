@@ -22,12 +22,6 @@ fn main() {
                 "cargo:rustc-link-search=native={ndk}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android"
             );
         }
-        println!("cargo:rustc-link-lib=static=c++_static");
-        println!("cargo:rustc-link-lib=static=c++abi");
-        // Second pass: c++_static objects pulled above reference
-        // __cxa_guard_* from c++abi; archives are single-pass.
-        println!("cargo:rustc-link-lib=static=c++abi");
-        println!("cargo:rustc-link-lib=static=c++_static");
         println!("cargo:rustc-link-arg=-Wl,--as-needed");
     }
 }
