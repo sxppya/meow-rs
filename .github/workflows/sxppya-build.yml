@@ -130,7 +130,7 @@ jobs:
           # bare core binary must not DT_NEEDED it. -static-libstdc++
           # makes the final clang link pull libc++_static instead.
           # The NEEDED check below verifies this actually took.
-          RUSTFLAGS: "-C link-arg=-Wl,-Bstatic -C link-arg=-lc++_static -C link-arg=-lc++abi -C link-arg=-Wl,-Bdynamic -C link-arg=-Wl,--as-needed -C link-arg=-static-libstdc++"
+          RUSTFLAGS: "-C link-arg=-Wl,--as-needed"
         run: |
           set -euo pipefail
           llvm="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -170,6 +170,7 @@ jobs:
           # Profile already strips; strip again so the artifact is
           # stripped even if the profile changes.
           "$llvm/llvm-strip" dist/meow-android-arm64 || true
+          "$llvm/llvm-readelf" -d dist/meow-android-arm64 | grep NEEDED || true
           {
             echo "## Android arm64"
             echo '```'
