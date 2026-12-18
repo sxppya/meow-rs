@@ -411,6 +411,7 @@ pub(super) async fn swap_config_and_reconcile_tun(
                             l.spec,
                             meow_config::ListenerSpec::WireGuard(_)
                                 | meow_config::ListenerSpec::Tun(_)
+                                | meow_config::ListenerSpec::Ebpf(_)
                         )
                     });
                 let keepalive = has_tcp_listener.then(|| effective_keepalive(raw));
@@ -1225,7 +1226,9 @@ pub(super) async fn put_configs(
     if let Some(l) = named_listeners.iter().find(|l| {
         matches!(
             l.spec,
-            meow_config::ListenerSpec::Anytls(_) | meow_config::ListenerSpec::Vless(_)
+            meow_config::ListenerSpec::Anytls(_)
+                | meow_config::ListenerSpec::Vless(_)
+                | meow_config::ListenerSpec::Ebpf(_)
         ) && gate(&l.spec).is_some()
     }) {
         let feature = gate(&l.spec).expect("find() already selected a missing feature");

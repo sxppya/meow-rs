@@ -187,9 +187,21 @@ impl<'de> Deserialize<'de> for ProcessLookupMode {
     /// A string value parsed like [`std::str::FromStr`]: an unsupported
     /// spelling is a hard deserialization error, not a warning — matching
     /// upstream's raw-config parse failure.
+    ///
+    /// Boolean spellings found in real mihomo configs are also accepted
+    /// (sxppya compat): `false` means `off`, `true` means `always`.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Bool(bool),
+            Text(String),
+        }
+        match Repr::deserialize(deserializer)? {
+            Repr::Bool(false) => Ok(Self::Off),
+            Repr::Bool(true) => Ok(Self::Always),
+            Repr::Text(s) => s.parse().map_err(serde::de::Error::custom),
+        }
     }
 }
 

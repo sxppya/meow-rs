@@ -973,6 +973,7 @@ fn listener_feature_gate(spec: &meow_config::ListenerSpec) -> Option<&'static st
         S::Tun(_) => (!cfg!(feature = "listener-tun")).then_some("listener-tun"),
         S::Anytls(_) => (!cfg!(feature = "listener-anytls")).then_some("listener-anytls"),
         S::Vless(_) => (!cfg!(feature = "listener-vless")).then_some("listener-vless"),
+        S::Ebpf(_) => (!cfg!(feature = "listener-ebpf")).then_some("listener-ebpf"),
     }
 }
 
@@ -1481,12 +1482,90 @@ async fn run(
     use meow_config::ListenerSpec;
 
     let mut named_listeners = config.listeners.named.clone();
+    #[cfg(feature = "listener-ebpf")]
+    let mut ebpf_handles: Vec<meow_listener::ebpf::EbpfHandle> = Vec::new();
     for nl in &mut named_listeners {
         // A named `type: tun` owns no socket — skip the bind entirely
         // (`""` is not a bindable address). It spawns here like every
         // named inbound, but its startup failures are fatal: the sole
         // effective TUN cannot be left half-started behind a "running"
         // banner, and no PUT-path rollback exists for it.
+        // `type: ebpf` owns no socket port either; its startup failure is
+        // fatal like TUN's — silently unproxied traffic is worse than a
+        // failed boot. The handle (programs, links, internal sockets)
+        // must live as long as the daemon.
+        if let ListenerSpec::Ebpf(cfg) = &nl.spec {
+            #[cfg(feature = "listener-ebpf")]
+            {
+                let prefixes = |tags: &[String]| -> Vec<ipnet::IpNet> {
+                    let providers = rule_providers.read();
+                    let mut out = Vec::new();
+                    for tag in tags {
+                        match providers.get(tag) {
+                            Some(p) => out.extend(p.snapshot().ip_prefixes()),
+                            None => tracing::warn!(
+                                "listener '{}': bypass-rule-set '{tag}' not loaded; bypassing nothing for it",
+                                nl.name
+                            ),
+                        }
+                    }
+                    out
+                };
+                let start_cfg = meow_listener::ebpf::EbpfStartConfig {
+                    name: nl.name.clone(),
+                    bypass_prefixes_local: cfg
+                        .local
+                        .as_ref()
+                        .map(|l| prefixes(&l.bypass_rule_set))
+                        .unwrap_or_default(),
+                    bypass_prefixes_shared: cfg
+                        .shared
+                        .as_ref()
+                        .map(|sh| prefixes(&sh.bypass_rule_set))
+                        .unwrap_or_default(),
+                    fakeip_v4: config
+                        .raw
+                        .dns
+                        .as_ref()
+                        .and_then(|d| d.fake_ip_range.as_deref())
+                        .and_then(|r| r.parse().ok()),
+                    fakeip_v6: config
+                        .raw
+                        .dns
+                        .as_ref()
+                        .and_then(|d| d.fake_ip_range6.as_deref())
+                        .and_then(|r| r.parse().ok()),
+                    dns_listen: config.dns.listen_addr,
+                    config: cfg.clone(),
+                };
+                match meow_listener::ebpf::start_ebpf_listener(
+                    tunnel.clone(),
+                    start_cfg,
+                    nl.route_override.clone(),
+                )
+                .await
+                {
+                    Ok(handle) => ebpf_handles.push(handle),
+                    Err(msg) => {
+                        listener_failed(&nl.name, &format!("eBPF failed to start: {msg}"));
+                        return Err(anyhow::anyhow!(
+                            "listener '{}': eBPF failed to start: {msg}",
+                            nl.name
+                        ));
+                    }
+                }
+            }
+            #[cfg(not(feature = "listener-ebpf"))]
+            {
+                let _ = cfg;
+                listener_failed(&nl.name, "ebpf requires feature 'listener-ebpf'");
+                return Err(anyhow::anyhow!(
+                    "listener '{}': ebpf requires feature 'listener-ebpf'",
+                    nl.name
+                ));
+            }
+            continue;
+        }
         if let ListenerSpec::Tun(cfg) = &nl.spec {
             #[cfg(feature = "listener-tun")]
             {
@@ -1939,6 +2018,7 @@ async fn run(
             // Spawned above the bind (a TUN owns no socket) — this arm
             // is unreachable, kept only for exhaustiveness.
             ListenerSpec::Tun(_) => {}
+            ListenerSpec::Ebpf(_) => {}
         }
     }
 

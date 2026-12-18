@@ -75,7 +75,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` invalid static entries | differs deliberately | [ADR-0002](adr/0002-upstream-divergence-policy.md) Class A: a declared target vanishing changes routing and privacy properties, so lenient startup binds a failed named static leaf as a dead unavailable placeholder — the name keeps resolving and every dial through it fails closed instead of sliding to another target. Strict mode and `meow -t` reject the document. The boundary is deliberate: a name that was never declared (or was removed) keeps mihomo's scan-continuation semantics ([#513](https://github.com/MetaCubeX/mihomo/issues/513)), groups keep their member/liveness rules — a `load-balance` with no usable UDP member and a relay whose chain cannot expand still decline UDP and let ordinary scanning continue — and provider-supplied nodes keep provider-specific filtering/drop semantics. |
 | `proxies:` — rematch | ✓ | Control outbound (upstream `C.Rematch`): carries no address and never dials — a rule that selects it stamps `Metadata.rematchName` (`target-rematch-name`) and/or switches the active rule list (`target-sub-rule`) and re-enters the scan iteratively. At least one `target-*` field required; `""` is the explicit clear form (clears the marker / returns to the top-level rules), `null`/omitted leaves the field unchanged. No `server`/`port`; `udp:` is ignored (the transition precedes the capability check) and `dialer-proxy` is a hard error. Re-visiting an adapter or exceeding 32 transitions rejects the flow — no slide to a later rule. |
 | `proxies:` — dns | ✓ | Resolver leaf (upstream `C.Dns`): consumes the flow's raw DNS payload through meow's own resolver — the nominal destination is never contacted, `DST-PORT,53,dns-out` is routing syntax only. No endpoint keys; `server`/`port`/`udp`/transport keys are ignored with warnings (any shape, even ill-typed) and `dialer-proxy` is ignored. Works on `proxies:` entries and inside `proxy-providers:`. See [specs/dns-outbound.md](specs/dns-outbound.md). |
-| `proxy-groups:` — selector, url-test, fallback | ✓ | Fully supported. |
+| `proxy-groups:` — selector, url-test, fallback, load-balance, relay, smart | ✓ | Smart is the liuran001/vernesong weighted group (see below). |
 | `proxy-groups:` — load-balance | ✓ | round-robin + consistent-hashing (M1.C-1). |
 | `proxy-groups:` — relay | ✓ | Chain multiple outbounds (M1.C-2). |
 | `rules:` — DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD | ✓ | Fully supported. |
@@ -135,10 +135,10 @@ These fields parse without error but behave differently from Go mihomo:
 | `skip-auth-prefixes` | Defaults to `[]` | Always includes `127.0.0.1/32` + `::1/128` | A |
 | `skip-auth-prefixes` with invalid CIDR | Silently dropped | Hard parse error | A |
 | `dns.nameserver: quic://...` | Supported | Supported (same scheme, same 853 default) when built with `dns-quic`; otherwise a hard error naming the feature | — |
-| `dns.nameserver: https://…#h3=true` (params in the fragment) | Supported | Hard error with the fix spelled out — `#` is SNI in meow-rs, so parameters belong in `?h3=true` | A |
+| `dns.nameserver: https://…#h3=true` (params in the fragment) | Supported | Supported — mihomo fragment parameters (`h3=`, `disable-qtype-<n>=`, `disable-ipv4/ipv6=`) are parsed; unknown parameters hard-error. `?h3=true` also works. | — |
 | `dns.prefer-h3` on a build without `dns-quic` | n/a | Hard load error, never a silent downgrade to HTTP/1.1 | A |
 | `dns.nameserver: sdns://...` | Warn-drop (silent) | Hard error | A |
-| `dns.nameserver: tls://…#NAME` / `https://…#NAME` | `#` is SNI | Same — `#` is SNI. When `NAME` matches a configured proxy, a warning points out the routing intent was probably `?proxy=NAME` (lowercase `proxy` only), the spelling that tunnels the exchange through that adapter (`tls://8.8.8.8#dns.google?proxy=JP` for SNI + proxy together). | — |
+| `dns.nameserver: tls://…#NAME` / `https://…#NAME` | `#NAME` is a proxy/group routing tag | Same when `NAME` matches a configured proxy/group or `DIRECT` (e.g. `#香港`, `#DIRECT&disable-qtype-65=true`); the SNI then resets to the host. A fragment naming nothing configured keeps the meow-rs SNI meaning (`#dns.google`), and `tls://8.8.8.8#dns.google?proxy=JP` spells SNI + proxy together. Trade-off: an SNI that coincidentally equals a proxy/group name is read as a routing tag, matching mihomo. | — |
 | `dns.nameserver: udp/tcp entry with ?…` | Accepted — `url.Parse` keeps the query and it is silently ignored (semantic drift, not a rejection) | Hard error (`InvalidParams`) — `?` sections exist only on `tls://`/`https://`; plain entries keep `#PROXY`. | A |
 | `dns.default-nameserver: tls://...` | Allowed (bootstrap loop risk) | Hard error | A |
 | `dns.default-nameserver` absent with encrypted hostname upstream | Fails at first query | Hard error at load | A |
@@ -571,6 +571,29 @@ Fully supported. `url-test` uses real HTTP GET (not raw TCP).
 `expected-status` — warn-once per field; it runs no probe loop (upstream
 sweeps static members of every group type since v1.18.4).
 
+### smart
+
+The liuran001/vernesong `smart` group (GPL-3.0), ported in the
+`sxppya-compat` fork: per-(target, node) connection history scored at
+connection end by the statistical `CalculateWeight` formula or, with
+`uselightgbm: true`, by a LightGBM `Model.bin` in the home directory
+(30- and 32-feature models, embedded `[transforms]` scalers;
+`lgbm-url` / `lgbm-auto-update` / `lgbm-update-interval` hours keep it
+fresh, missing/invalid models fall back to statistical weights).
+Selection ranks stored weights (time-decayed, `AllowedWeight` floor)
+ahead of delay-ordered padding (`policy-priority` factor first, then
+`tolerance`-bucketed probe delay); dialing tries the first three
+candidates singly, then parallel batches of five. `prefer-asn` keys
+statistics by destination ASN when an ASN MMDB is present and
+degrades to wildcard-host keying otherwise; `penalize-unstable` is
+inert for smart, as in liuran001. Statistics persist to
+`<home>/smart-stats.json`. Not ported: host/node blocking and refusal
+learning, exit-region probing, slow-transfer eviction, MAD stability
+bans, TCP loss sampling, unwrap pinning, and `collectdata` export.
+`GET /proxies` reports `type: Smart` with `all`/`now`/`fixed`/
+`testUrl`/`history`; `now` is the fixed or last-used member (Go
+reports the literal `Smart - Select` when unfixed).
+
 ### load-balance
 
 Supported in M1.C-1. Two strategies: `round-robin` (default) and
@@ -786,7 +809,9 @@ dns:
   exactly one label, `.` for any-depth subdomains excluding the apex.
   `rule-set:` / `geosite:` entries import domain sets (comma-separated names,
   e.g. `rule-set:ads,private,cn`; `rule-set` providers must be `domain` or
-  `classical`). `fake-ip-filter-mode: rule` is not implemented yet.
+  `classical`). `fake-ip-filter-mode: rule` is supported: ordered
+  domain rules (`Rule-Set,cn,real-ip`, `Domain-Suffix,example.com,real-ip`,
+  `Match,fake-ip`; rule types case-insensitive), first match wins.
 - **AAAA in v4-only configs.** Returns NOERROR-empty so clients fall back
   to IPv4 cleanly. To allocate v6 fake IPs alongside the v4 pool, set
   `fake-ip-range6` (e.g. `fdfe:dcba:9876::/64`) — an IPv6 CIDR in

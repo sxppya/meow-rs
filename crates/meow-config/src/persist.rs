@@ -187,6 +187,11 @@ pub fn merge_raw_config(base: &RawConfig, mut disk: RawConfig, live: &RawConfig)
         disable_keep_alive,
         profile,
         ntp,
+        lgbm_auto_update,
+        lgbm_update_interval,
+        lgbm_url,
+        // Source-scan metadata, never serialized — nothing to merge.
+        anchor_keys: _,
         extra,
     } = base;
 
@@ -269,6 +274,9 @@ pub fn merge_raw_config(base: &RawConfig, mut disk: RawConfig, live: &RawConfig)
         disable_keep_alive,
         profile,
         ntp,
+        lgbm_auto_update,
+        lgbm_update_interval,
+        lgbm_url,
     );
 
     if !raw_dns_exact_eq(&live.dns, dns) {

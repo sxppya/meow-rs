@@ -2968,10 +2968,34 @@ fn dns_uses_proxy_refs(raw: &RawConfig) -> bool {
         return false;
     };
     // Decide from the parsed entry, not a raw `#`: on `tls://` / `https://`
-    // the fragment is SNI (`tls://1.1.1.1#dns.google`), not a proxy tag. An
-    // unparseable entry fails the DNS build itself, so it is no ref here.
-    let tagged =
-        |s: &str| meow_dns::NameServerEntry::parse(s).is_ok_and(|entry| entry.proxy.is_some());
+    // a fragment naming nothing configured is SNI
+    // (`tls://1.1.1.1#dns.google`), while a fragment naming a configured
+    // proxy/group (or DIRECT) is a mihomo routing tag (`#香港`) that
+    // captures that adapter at build time. An unparseable entry fails the
+    // DNS build itself, so it is no ref here.
+    let mut known: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    known.insert("DIRECT");
+    if let Some(proxies) = raw.proxies.as_deref() {
+        for proxy in proxies {
+            if let Some(name) = proxy.get("name").and_then(|v| v.as_str()) {
+                known.insert(name);
+            }
+        }
+    }
+    if let Some(groups) = raw.proxy_groups.as_deref() {
+        for group in groups {
+            known.insert(group.name.as_str());
+        }
+    }
+    let tagged = |s: &str| {
+        meow_dns::NameServerEntry::parse(s).is_ok_and(|entry| {
+            entry.proxy.is_some()
+                || entry
+                    .fragment_candidate
+                    .as_deref()
+                    .is_some_and(|name| known.contains(name))
+        })
+    };
     let urls_tagged = |urls: &Option<Vec<String>>| {
         urls.as_deref()
             .is_some_and(|us| us.iter().any(|u| tagged(u)))

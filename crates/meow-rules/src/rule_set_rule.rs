@@ -82,6 +82,12 @@ impl Rule for RuleSetRule {
         self.set.matches(&swapped, helper)
     }
 
+    fn match_domain(&self, domain: &str) -> Option<bool> {
+        // Domain-axis view for fake-ip-filter rule mode and classical
+        // `matches_domain` evaluation: the set's own domain matchers.
+        Some(self.set.matches_domain(domain))
+    }
+
     fn adapter(&self) -> &str {
         &self.adapter
     }

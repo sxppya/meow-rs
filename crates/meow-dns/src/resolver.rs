@@ -1183,9 +1183,9 @@ impl Resolver {
     /// resulting resolver is never queried because the process exits.
     #[allow(clippy::too_many_arguments)]
     pub async fn new_with_bootstrap_with_proxies(
-        main_urls: Vec<NameServerEntry>,
-        fallback_urls: Vec<NameServerEntry>,
-        default_ns: Vec<NameServerEntry>,
+        mut main_urls: Vec<NameServerEntry>,
+        mut fallback_urls: Vec<NameServerEntry>,
+        mut default_ns: Vec<NameServerEntry>,
         mode: DnsMode,
         hosts: impl Into<Arc<DomainTrie<HostEntry>>>,
         use_hosts: bool,
@@ -1195,6 +1195,16 @@ impl Resolver {
         proxy_registry: &HashMap<SmolStr, Arc<dyn meow_common::Proxy>>,
         skip_bootstrap: bool,
     ) -> Result<Self, BootstrapError> {
+        // mihomo fragment tags: `#<group>` on an encrypted entry names
+        // the routing proxy when it matches a configured proxy/group
+        // (or DIRECT); otherwise the fragment stays an SNI override.
+        for entry in main_urls
+            .iter_mut()
+            .chain(fallback_urls.iter_mut())
+            .chain(default_ns.iter_mut())
+        {
+            entry.resolve_mihomo_fragment_tag(|name| proxy_registry.contains_key(name));
+        }
         // ── Validate proxy references up front so misconfig fails loud.
         // `default_ns` entries are forbidden from carrying a proxy tag —
         // they are the bootstrap path that resolves the proxy server's own
@@ -1216,25 +1226,6 @@ impl Resolver {
                         proxy: p.clone(),
                     });
                 }
-                continue;
-            }
-            // Migration aid: `#name` on a tls:///https:// entry is SNI
-            // here, not a proxy name — a config migrated from mihomo that
-            // meant `#X` as a proxy tag silently loses its routing intent
-            // when `X` happens to be a real proxy name. Warn loudly so the
-            // user can switch to `?proxy=X`.
-            let sni = match &entry.url {
-                NameServerUrl::Tls { sni, .. }
-                | NameServerUrl::Https { sni, .. }
-                | NameServerUrl::Quic { sni, .. } => sni.as_str(),
-                _ => continue,
-            };
-            if proxy_registry.contains_key(sni) {
-                tracing::warn!(
-                    "nameserver '{entry}' looks like it tags proxy '{sni}' with '#': \
-                     `#X` on encrypted entries is SNI — did you mean `?proxy=X`?",
-                    entry = entry.url
-                );
             }
         }
 
@@ -1254,6 +1245,16 @@ impl Resolver {
             };
         let main_proxies = resolve_proxy(&main_urls);
         let fallback_proxies = resolve_proxy(&fallback_urls);
+        let main_disable: Vec<Vec<u16>> =
+            main_urls.iter().map(|e| e.disable_qtypes.clone()).collect();
+        let fallback_disable: Vec<Vec<u16>> = fallback_urls
+            .iter()
+            .map(|e| e.disable_qtypes.clone())
+            .collect();
+        let default_disable: Vec<Vec<u16>> = default_ns
+            .iter()
+            .map(|e| e.disable_qtypes.clone())
+            .collect();
         let main_urls: Vec<NameServerUrl> = main_urls.into_iter().map(|e| e.url).collect();
         let fallback_urls: Vec<NameServerUrl> = fallback_urls.into_iter().map(|e| e.url).collect();
         let default_ns: Vec<NameServerUrl> = default_ns.into_iter().map(|e| e.url).collect();
@@ -1335,10 +1336,12 @@ impl Resolver {
             } else {
                 default_ns
                     .iter()
-                    .map(|ns| {
+                    .zip(default_disable.iter())
+                    .map(|(ns, disable)| {
                         Arc::new(
                             Self::build_resolver_client(ns, &HashMap::new(), None)
-                                .with_timeout(Duration::from_secs(3)),
+                                .with_timeout(Duration::from_secs(3))
+                                .with_disable_qtypes(disable.clone()),
                         )
                     })
                     .collect()
@@ -1390,7 +1393,10 @@ impl Resolver {
         let main: Vec<Arc<DnsClient>> = main_urls
             .iter()
             .zip(main_proxies)
-            .map(|(url, proxy)| Self::build_single_resolver_with_proxy(url, &resolved_map, proxy))
+            .zip(main_disable)
+            .map(|((url, proxy), disable)| {
+                Self::build_single_resolver_with_proxy_disable(url, &resolved_map, proxy, disable)
+            })
             .collect();
         let fallback = if fallback_urls.is_empty() {
             None
@@ -1399,8 +1405,14 @@ impl Resolver {
                 fallback_urls
                     .iter()
                     .zip(fallback_proxies)
-                    .map(|(url, proxy)| {
-                        Self::build_single_resolver_with_proxy(url, &resolved_map, proxy)
+                    .zip(fallback_disable)
+                    .map(|((url, proxy), disable)| {
+                        Self::build_single_resolver_with_proxy_disable(
+                            url,
+                            &resolved_map,
+                            proxy,
+                            disable,
+                        )
                     })
                     .collect(),
             )
@@ -1463,6 +1475,19 @@ impl Resolver {
         proxy: Option<Arc<dyn meow_common::Proxy>>,
     ) -> Arc<DnsClient> {
         Arc::new(Self::build_resolver_client(url, resolved, proxy))
+    }
+
+    /// [`Self::build_single_resolver_with_proxy`] plus mihomo
+    /// `disable-qtype-<n>` fragment filtering for the entry.
+    pub fn build_single_resolver_with_proxy_disable(
+        url: &NameServerUrl,
+        resolved: &HashMap<String, IpAddr>,
+        proxy: Option<Arc<dyn meow_common::Proxy>>,
+        disable_qtypes: Vec<u16>,
+    ) -> Arc<DnsClient> {
+        Arc::new(
+            Self::build_resolver_client(url, resolved, proxy).with_disable_qtypes(disable_qtypes),
+        )
     }
 
     fn build_resolver_client(

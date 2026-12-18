@@ -56,6 +56,15 @@ mod unit_tests {
         assert!(dns_uses_proxy_refs(&raw(
             "dns:\n  nameserver-policy:\n    'example.com': [tcp://1.1.1.1#P]\n"
         )));
+        // mihomo fragment tag on an encrypted entry naming a configured
+        // group captures that group — it is a proxy ref. The same
+        // fragment with no such group stays SNI.
+        assert!(dns_uses_proxy_refs(&raw(
+            "proxy-groups:\n  - {name: 香港, type: select, proxies: [DIRECT]}\ndns:\n  nameserver:\n    - https://1.1.1.1/dns-query#香港\n"
+        )));
+        assert!(!dns_uses_proxy_refs(&raw(
+            "dns:\n  nameserver:\n    - https://1.1.1.1/dns-query#香港\n"
+        )));
     }
 
     /// Issue #533: a `#name` nameserver captures adapters whose registry

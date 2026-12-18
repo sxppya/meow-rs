@@ -43,6 +43,8 @@ pub(crate) fn monotonic_ms() -> u64 {
 pub mod anytls;
 #[cfg(feature = "listener-anytls")]
 pub(crate) mod anytls_uot;
+#[cfg(feature = "listener-ebpf")]
+pub mod ebpf;
 #[cfg(feature = "listener-http")]
 pub mod http_proxy;
 #[cfg(feature = "listener-mixed")]
@@ -88,6 +90,8 @@ pub(crate) mod stream_sniff;
 
 #[cfg(feature = "listener-anytls")]
 pub use anytls::{validate_listener_spec, AnytlsListener, AnytlsListenerSpec};
+#[cfg(feature = "listener-ebpf")]
+pub use ebpf::{start_ebpf_listener, EbpfHandle, EbpfStartConfig};
 #[cfg(feature = "listener-mixed")]
 pub use mixed::MixedListener;
 #[cfg(feature = "listener-shadowsocks")]

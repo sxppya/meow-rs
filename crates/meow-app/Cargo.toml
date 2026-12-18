@@ -139,6 +139,9 @@ listener-anytls = ["meow-listener/listener-anytls"]
 # standard TLS 1.3 or REALITY outer termination, UUID auth and TCP tunnel
 # routing. In `full`; `minimal` leaves it out (ADR-0007).
 listener-vless = ["meow-listener/listener-vless"]
+# eBPF interception inbound (`type: ebpf`, liuran001 port, GPL-3.0).
+# Linux/Android only at runtime; in `full`, not `minimal`.
+listener-ebpf = ["meow-listener/listener-ebpf"]
 
 # Convenience bundles
 minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]
@@ -147,7 +150,7 @@ full = [
     "shadow-tls", "restls", "jls", "gost-plugin",
     "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",
-    "listener-shadowsocks", "listener-wireguard", "listener-anytls", "listener-vless",
+    "listener-shadowsocks", "listener-wireguard", "listener-anytls", "listener-vless", "listener-ebpf",
     "api-tls",
     "external-ui-download",
     "logbook",
@@ -169,6 +172,7 @@ ignored = ["meow-proxy"]
 meow-common = { workspace = true }
 meow-config = { workspace = true, default-features = false }
 meow-rules = { workspace = true }
+ipnet = { workspace = true }
 meow-tunnel = { workspace = true }
 meow-listener = { workspace = true, default-features = false }
 meow-dns = { workspace = true, default-features = false }

@@ -8,6 +8,7 @@ pub mod dns_parser;
 mod dns_proxy;
 mod dns_response_rules;
 pub mod dropped_providers;
+pub mod ebpf_listener;
 pub mod ech_dns;
 // Force-disabled on iOS/Android: mobile apps embed their own UI and must not
 // ship the unzip/download path regardless of the feature flag (issue #223).
@@ -608,6 +609,14 @@ pub enum ListenerSpec {
     /// `listener-vless` build feature — the same pattern as
     /// `type: anytls` vs. `listener-anytls`.
     Vless(VlessListenerConfig),
+    /// eBPF interception inbound (`type: ebpf`, liuran001/mihomo port,
+    /// GPL-3.0): cgroup/TC data planes rewrite local and shared-network
+    /// traffic into the tunnel. Owns no socket port (`NamedListener`
+    /// port/listen are inert, like `Tun`). Always parses; servability is
+    /// gated at runtime by the `listener-ebpf` build feature and kernel
+    /// privileges — a config that asks for it on a build/host that cannot
+    /// serve it fails loudly at startup, never silently unproxied.
+    Ebpf(ebpf_listener::EbpfListenerConfig),
 }
 
 /// Per-listener config for the `anytls` inbound (`ListenerSpec::Anytls`).
@@ -1169,6 +1178,7 @@ impl ListenerSpec {
             Self::Tun(_) => "tun",
             Self::Anytls(_) => "anytls",
             Self::Vless(_) => "vless",
+            Self::Ebpf(_) => "ebpf",
         }
     }
 }
@@ -2426,7 +2436,7 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
     // below the 32-level budget (migration review F1). The join is a
     // synchronous block on paths that already parsed inline — startup and
     // reload — so nothing downstream changes. See `meow_common::yaml`.
-    let raw = meow_common::yaml::run_on_parse_stack(
+    let mut raw = meow_common::yaml::run_on_parse_stack(
         content,
         |doc| -> Result<raw::RawConfig, anyhow::Error> {
             let root: yaml_tree::SpannedNode =
@@ -2438,7 +2448,46 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
     // Alias-conflict warnings are scoped to the document admission — this
     // parse — not to the rebuild passes it later fans out to (issue #974).
     validation::warn_store_fake_ip_alias(&raw);
+    raw.anchor_keys = scan_top_level_anchor_keys(content);
     Ok(raw)
+}
+
+/// Top-level keys whose value defines a YAML anchor (`P: &P ...`) — the
+/// operator's anchor-holder keys. The parsed tree drops anchor
+/// information, so this scans the source text: only unindented
+/// `key: &anchor` lines count, which keeps a plain scalar that merely
+/// contains `&` (or an indented anchor inside a real section) from
+/// suppressing a genuine unknown-key warning.
+fn scan_top_level_anchor_keys(content: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for line in content.lines() {
+        if line.starts_with([' ', '\t', '#', '-']) || line.trim().is_empty() {
+            continue;
+        }
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || key.contains([
+                ' ', '\t', '{', '}', '[', ']', ',', '&', '*', '!', '|', '>', '%', '@', '`', '"',
+                '\'',
+            ])
+        {
+            continue;
+        }
+        let rest = rest.trim_start();
+        if let Some(anchor) = rest.strip_prefix('&') {
+            // Anchor name runs to the next whitespace / flow delimiter.
+            let name_len = anchor
+                .find(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | '[' | ']' | ','))
+                .unwrap_or(anchor.len());
+            if name_len > 0 {
+                keys.push(key.to_string());
+            }
+        }
+    }
+    keys
 }
 
 /// Unique-per-call scratch sibling for atomic write-then-rename saves —
@@ -3187,7 +3236,7 @@ fn collect_dialer_edges(
         // (`parse_dns_node` emits the ignored-key warning instead).
         if matches!(
             raw_proxy.get("type").and_then(|v| v.as_str()),
-            Some("rematch") | Some("dns")
+            Some("rematch") | Some("dns") | Some("reject") | Some("reject-drop")
         ) {
             continue;
         }
@@ -4898,6 +4947,138 @@ async fn prefetch_proxy_layer_async(
     reason = "the rebuild passes every stage of one config build through; \
               bundling them would only rename the same list"
 )]
+/// Smart-group LightGBM wiring (liuran001 `component/updater` +
+/// `lightgbm.GetModel`): when a smart group sets `uselightgbm` (or
+/// the top-level `lgbm-*` keys are present), load `<home>/Model.bin`
+/// into the process-global slot and, with `lgbm-auto-update`, keep it
+/// fresh from `lgbm-url` every `lgbm-update-interval` hours. Missing
+/// or invalid models degrade to statistical weights. Downloads only
+/// happen inside a tokio runtime (never on `-t`/validation lanes
+/// without one), and one updater task per (url, interval) pair.
+fn configure_smart(raw: &raw::RawConfig) {
+    configure_smart_asn(raw);
+    configure_smart_lgbm(raw);
+}
+
+/// Install the IP -> ASN lookup smart `prefer-asn` groups key their
+/// statistics by, from the configured/default ASN MMDB (retained
+/// mmap reader). No database -> lookup cleared and prefer-asn
+/// degrades to wildcard-host keying, like Go without ASN data.
+fn configure_smart_asn(raw: &raw::RawConfig) {
+    let wants_asn = raw
+        .proxy_groups
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .any(|g| g.group_type == "smart" && g.prefer_asn.unwrap_or(false));
+    if !wants_asn {
+        return;
+    }
+    let geo = geodata::parse_geodata(raw).ok();
+    let asn_path = geo
+        .as_ref()
+        .and_then(|g| g.asn_path.clone())
+        .unwrap_or_else(default_asn_path);
+    let candidates = [
+        asn_path,
+        meow_common::resolved_home_dir().join("ASN.mmdb"),
+        meow_common::resolved_home_dir().join("GeoLite2-ASN.mmdb"),
+    ];
+    for path in candidates {
+        if !path.exists() {
+            continue;
+        }
+        // Safety: read-only database file, retained for process life.
+        match unsafe { maxminddb::Reader::open_mmap(&path) } {
+            Ok(reader) => {
+                let reader = std::sync::Arc::new(reader);
+                tracing::info!("[Smart] prefer-asn using ASN database {}", path.display());
+                meow_proxy::set_asn_lookup(Some(std::sync::Arc::new(move |ip| {
+                    let lookup = reader.lookup(ip).ok()?;
+                    lookup
+                        .decode_path::<u32>(&[maxminddb::PathElement::Key(
+                            "autonomous_system_number",
+                        )])
+                        .ok()
+                        .flatten()
+                })));
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("[Smart] cannot open ASN database {}: {e}", path.display());
+            }
+        }
+    }
+    tracing::warn!("[Smart] prefer-asn set but no ASN.mmdb found; statistics keyed by host");
+    meow_proxy::set_asn_lookup(None);
+}
+
+fn configure_smart_lgbm(raw: &raw::RawConfig) {
+    let wants_model = raw
+        .proxy_groups
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .any(|g| g.group_type == "smart" && g.use_lightgbm.unwrap_or(false));
+    if !wants_model && raw.lgbm_url.is_none() && raw.lgbm_auto_update.is_none() {
+        return;
+    }
+    let home = meow_common::resolved_home_dir();
+    tracing::info!("[Smart] {}", meow_proxy::smart_load_model_from_home(&home));
+    if !raw.lgbm_auto_update.unwrap_or(false) || is_offline_validate() {
+        // Validation lanes (-t) never reach the network.
+        return;
+    }
+    let interval_hours = raw.lgbm_update_interval.unwrap_or(72);
+    if interval_hours == 0 {
+        tracing::error!("[Smart] invalid lgbm-update-interval: 0");
+        return;
+    }
+    let url = raw
+        .lgbm_url
+        .clone()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| meow_proxy::SMART_DEFAULT_MODEL_URL.to_string());
+    static UPDATER_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let key = format!("{url}|{interval_hours}");
+    {
+        let mut guard = UPDATER_KEY.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        *guard = Some(key);
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let interval = std::time::Duration::from_secs(interval_hours * 3600);
+        loop {
+            // Overdue when Model.bin is missing or older than the interval.
+            let overdue = match std::fs::metadata(meow_proxy::smart_model_path(&home))
+                .and_then(|m| m.modified())
+            {
+                Ok(modified) => modified
+                    .elapsed()
+                    .map(|age| age >= interval)
+                    .unwrap_or(true),
+                Err(_) => true,
+            };
+            if overdue {
+                tracing::info!("[Smart] updating LightGBM model from {url}");
+                match internal_http::fetch_direct(&url).await {
+                    Ok(data) => match meow_proxy::smart_install_model_bytes(&home, &data) {
+                        Ok(desc) => tracing::info!("[Smart] {desc}"),
+                        Err(e) => tracing::error!("[Smart] model update rejected: {e}"),
+                    },
+                    Err(e) => tracing::error!("[Smart] model download failed: {e:#}"),
+                }
+            }
+            tokio::time::sleep(interval).await;
+        }
+    });
+}
+
 fn rebuild_from_raw_impl(
     raw: &raw::RawConfig,
     cache_dir: Option<&Path>,
@@ -4961,6 +5142,7 @@ fn rebuild_from_raw_impl(
     // key the typed schema dropped. Runs on every rebuild pass — startup's
     // `-t`/load passes and `PUT`/`PATCH /configs` rebuilds all re-emit.
     validation::validate_and_warn(raw);
+    configure_smart(raw);
     let strict = raw.strict.unwrap_or(false);
     let rule_strict =
         rule_admission_override.map_or_else(|| effective_rule_strict(raw.strict), |o| o.strict);
@@ -6362,6 +6544,7 @@ fn dns_policy_uses_geosite(raw: &raw::RawConfig) -> bool {
     dns_parser::dns_policy_keys(raw)
         .flat_map(dns_parser::expand_policy_keys)
         .any(|key| key.to_ascii_lowercase().starts_with("geosite:"))
+        || !dns_parser::fake_ip_rule_mode_refs(raw).1.is_empty()
 }
 
 fn collect_dns_policy_geosite_categories(
@@ -6380,6 +6563,7 @@ fn collect_dns_policy_geosite_categories(
             out.insert(category.to_string());
         }
     }
+    out.extend(dns_parser::fake_ip_rule_mode_refs(raw).1);
     out
 }
 
@@ -6845,8 +7029,11 @@ fn parse_listener_spec(
             raw_l,
             default_bind,
         )?)),
+        "ebpf" => Ok(ListenerSpec::Ebpf(
+            ebpf_listener::build_ebpf_listener_spec(raw_l)?,
+        )),
         other => anyhow::bail!(
-            "unknown listener type '{other}'; expected mixed, http, socks, socks5, tproxy, redir, shadowsocks, wireguard, anytls, vless, or tun"
+            "unknown listener type '{other}'; expected mixed, http, socks, socks5, tproxy, redir, shadowsocks, wireguard, anytls, vless, tun, or ebpf"
         ),
     }
 }
@@ -8262,6 +8449,9 @@ fn build_vless_listener_spec(
         ("res-tls", raw_l.res_tls.as_ref()),
         ("jls-config", raw_l.jls_config.as_ref()),
         ("mux-option", raw_l.mux_option.as_ref()),
+        // `network` is modeled for `type: ebpf`; on vless it keeps its
+        // migration-hint hard error.
+        ("network", raw_l.network.as_ref()),
     ] {
         if let Some(value) = value.filter(|v| !v.is_null()) {
             let _ = value;
@@ -9420,7 +9610,7 @@ fn declared_group_would_land(
 fn declared_group_type_buildable(group_type: &str) -> bool {
     matches!(
         group_type,
-        "select" | "url-test" | "fallback" | "load-balance" | "relay"
+        "select" | "url-test" | "fallback" | "load-balance" | "relay" | "smart"
     )
 }
 
@@ -9909,6 +10099,7 @@ fn build_named_listeners(
             // idle bound) — no warning on it either.
             (ListenerSpec::TProxy { udp: true, .. }, _)
             | (ListenerSpec::WireGuard(_), _)
+            | (ListenerSpec::Ebpf(_), _)
             | (_, None) => {}
             // `type: redir` already warned that `udp-timeout` is ignored
             // on it at spec-parse — don't warn a second time here.
@@ -10038,7 +10229,10 @@ fn build_named_listeners(
             ("outbound-interface", raw_l.outbound_interface.is_some()),
             ("inet4-address", raw_l.inet4_address.is_some()),
             ("inet6-address", raw_l.inet6_address.is_some()),
-            ("dns-mode", raw_l.dns_mode.is_some()),
+            (
+                "dns-mode",
+                raw_l.dns_mode.is_some() && !matches!(spec, ListenerSpec::Ebpf(_)),
+            ),
             ("strict-route", raw_l.strict_route.is_some()),
             (
                 "auto-detect-interface",
@@ -10077,6 +10271,60 @@ fn build_named_listeners(
                 raw_l.name
             );
         }
+        // eBPF-only fields set on another listener type warn — same shape
+        // as the checks above.
+        for (key, set) in [
+            ("mode", raw_l.mode.is_some()),
+            ("network", raw_l.network.is_some()),
+            ("tc-priority", raw_l.tc_priority.is_some()),
+            ("bypass-rule-set", raw_l.bypass_rule_set.is_some()),
+            ("fakeip-icmp", raw_l.fakeip_icmp.is_some()),
+            ("bypass-tun-direct", raw_l.bypass_tun_direct.is_some()),
+            (
+                "bypass-private-address",
+                raw_l.bypass_private_address.is_some(),
+            ),
+            ("tcp-splice", raw_l.tcp_splice.is_some()),
+            ("local", raw_l.local.is_some()),
+            ("shared", raw_l.shared.is_some()),
+        ] {
+            if set && !matches!(spec, ListenerSpec::Ebpf(_)) {
+                warn!(
+                    "listeners[{}].{key}: only meaningful on `type: ebpf`, ignored; \
+                     remove it to suppress this warning",
+                    raw_l.name
+                );
+            }
+        }
+        // `bypass-rule-set` tags must name defined rule-providers — a typo
+        // fails the listener outright instead of quietly bypassing nothing
+        // (upstream `NewInbound` contract).
+        if let ListenerSpec::Ebpf(cfg) = &spec {
+            for tag in cfg.bypass_rule_set_tags() {
+                let defined = raw
+                    .rule_providers
+                    .as_ref()
+                    .is_some_and(|m| m.contains_key(&tag));
+                if !defined {
+                    anyhow::bail!(
+                        "listeners[{}]: parse bypass-rule-set: rule-set not found: {tag}",
+                        raw_l.name
+                    );
+                }
+            }
+            for (key, present) in [
+                ("listen", raw_l.listen.is_some()),
+                ("port", raw_l.port.is_some()),
+            ] {
+                if present {
+                    warn!(
+                        "listeners[{}].{key}: `type: ebpf` owns no socket port, ignored; \
+                         remove it to suppress this warning",
+                        raw_l.name
+                    );
+                }
+            }
+        }
         let listen_raw = raw_l.listen.as_deref().unwrap_or_else(|| {
             // A `type: redir` or `transparent: true` entry only ever sees
             // PREROUTING-steered traffic, which the kernel delivers to the
@@ -10114,6 +10362,8 @@ fn build_named_listeners(
         // the first address plays `NamedListener.listen`/`port` while the
         // full `addresses` list stays on the spec.
         let (listen, port) = match &spec {
+            // No socket port exists — inert like the named-TUN entry.
+            ListenerSpec::Ebpf(_) => (String::new(), 0),
             ListenerSpec::Anytls(cfg) => (cfg.addresses[0].listen.clone(), cfg.addresses[0].port),
             ListenerSpec::Vless(cfg) => (cfg.addresses[0].listen.clone(), cfg.addresses[0].port),
             _ => resolve_listener_bind(listen_raw, raw_l.port)?,
@@ -10144,7 +10394,7 @@ fn build_named_listeners(
         // mark contract — steered/responder sockets are not marked, so
         // the key warns and ignores there.
         let routing_mark = match spec {
-            ListenerSpec::TProxy { .. } | ListenerSpec::WireGuard(_) => {
+            ListenerSpec::TProxy { .. } | ListenerSpec::WireGuard(_) | ListenerSpec::Ebpf(_) => {
                 if raw_l.routing_mark.is_some() {
                     warn!(
                         "listeners[{}].routing-mark: has no effect on `type: {}` — \
@@ -10681,7 +10931,7 @@ pub fn extract_health_check_specs(
         .filter(|g| {
             matches!(
                 g.group_type.as_str(),
-                "fallback" | "url-test" | "load-balance"
+                "fallback" | "url-test" | "load-balance" | "smart"
             )
         })
         .filter_map(|g| {

@@ -822,6 +822,8 @@ pub(crate) fn static_placeholder_adapter_type(
         "masque" => AdapterType::Masque,
         "rematch" => AdapterType::Rematch,
         "dns" => AdapterType::Dns,
+        "reject" => AdapterType::Reject,
+        "reject-drop" => AdapterType::RejectDrop,
         // Everything else — unknown types and a failed `direct` node alike —
         // takes the neutral tag: `AdapterType::Direct` would make relay treat
         // the dead hop as transparent and dial past it.
@@ -963,6 +965,14 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
     // no chain wrapper: `collect_dialer_edges` already rejects a
     // `dialer-proxy` on it structurally, and `parse_rematch` re-rejects
     // the key for the provider paths this dispatch also serves.
+    // `type: reject` / `type: reject-drop` — named black-hole leaves
+    // (mihomo compat; e.g. a "no network" node rules/groups can target).
+    // Same dispatch position as rematch/dns: no transport, no dialer opts.
+    if proxy_type == "reject" || proxy_type == "reject-drop" {
+        reject_unthreaded_dialer(name, proxy_type, dialer)?;
+        let adapter = meow_proxy::RejectAdapter::named(name, proxy_type == "reject-drop");
+        return Ok(Arc::new(WrappedProxy::new(Box::new(adapter))));
+    }
     if proxy_type == "rematch" {
         reject_unthreaded_dialer(name, "rematch", dialer)?;
         let adapter = parse_rematch(name, config)?;

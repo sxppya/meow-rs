@@ -162,11 +162,57 @@ impl fmt::Display for NameServerUrl {
 pub struct NameServerEntry {
     pub url: NameServerUrl,
     pub proxy: Option<String>,
+    /// mihomo fragment parameters `disable-qtype-<n>=true` (plus
+    /// `disable-ipv4` / `disable-ipv6`): query types this upstream must
+    /// never be asked for, and whose records are stripped from answers.
+    pub disable_qtypes: Vec<u16>,
+    /// Bare fragment segment of an encrypted entry (`#香港`, `#DIRECT`,
+    /// `#dns.google`), before the SNI-vs-proxy-tag decision. The parser
+    /// has no proxy registry, so the fragment initially lands in the
+    /// URL's SNI slot; [`Self::resolve_mihomo_fragment_tag`] re-reads it
+    /// as a routing tag when it names a configured proxy/group.
+    pub fragment_candidate: Option<String>,
 }
 
 impl NameServerEntry {
     pub fn plain(url: NameServerUrl) -> Self {
-        Self { url, proxy: None }
+        Self {
+            url,
+            proxy: None,
+            disable_qtypes: Vec::new(),
+            fragment_candidate: None,
+        }
+    }
+
+    /// mihomo fragment semantics for encrypted entries: `#<name>` names
+    /// the proxy/group the query rides through, not an SNI override.
+    /// When the bare fragment matches a configured proxy/group (or the
+    /// `DIRECT` built-in) and no explicit `?proxy=` tag is present,
+    /// move it from the SNI slot (reset to the host default) into
+    /// `proxy`. A fragment that names nothing configured keeps its
+    /// meow-rs SNI meaning, so `#dns.google` SNI overrides survive.
+    /// Returns true when the fragment became a routing tag.
+    pub fn resolve_mihomo_fragment_tag(&mut self, is_known_proxy: impl Fn(&str) -> bool) -> bool {
+        if self.proxy.is_some() {
+            return false;
+        }
+        let Some(candidate) = self.fragment_candidate.take() else {
+            return false;
+        };
+        if candidate != "DIRECT" && !is_known_proxy(&candidate) {
+            self.fragment_candidate = Some(candidate);
+            return false;
+        }
+        match &mut self.url {
+            NameServerUrl::Tls { addr, sni, .. }
+            | NameServerUrl::Https { addr, sni, .. }
+            | NameServerUrl::Quic { addr, sni, .. } => {
+                *sni = addr.to_string();
+            }
+            _ => return false,
+        }
+        self.proxy = Some(candidate);
+        true
     }
 
     /// Parse a nameserver string, returning the parsed `NameServerUrl` plus
@@ -191,6 +237,8 @@ impl NameServerEntry {
         let mut head: Cow<'_, str> = Cow::Borrowed(s);
         let mut query_proxy: Option<String> = None;
         let mut query_h3: Option<H3Policy> = None;
+        let mut disable_qtypes: Vec<u16> = Vec::new();
+        let mut fragment_candidate: Option<String> = None;
         if is_encrypted_form {
             if let Some(qidx) = s.rfind('?') {
                 // mihomo writes parameters into the `#` fragment, meow-rs
@@ -324,41 +372,54 @@ impl NameServerEntry {
                     "the parameter section must be the last '?' section in '{s}'"
                 )));
             }
-            // The fragment that survives `?`-section stripping must be
-            // clean SNI material: leftover `&`/`?` is the classic mihomo
-            // `#sni&proxy=P` migration typo — under our `#`=SNI
-            // divergence it is a garbage SNI that would only fail at
-            // handshake time, so refuse it at parse time instead.
+            // mihomo fragment grammar (sxppya compat): `#<bare>&k=v&...`
+            // where the bare segment is a proxy/group routing tag
+            // (`#香港`, `#DIRECT`) and `k=v` segments are per-entry
+            // parameters (`disable-qtype-65=true`, `h3=true`). The bare
+            // segment is ambiguous with meow-rs's `#sni` spelling, so it
+            // stays in the SNI slot for now and is recorded as a
+            // fragment candidate; the config layer re-reads it as a tag
+            // when it names a configured proxy/group (see
+            // `resolve_mihomo_fragment_tag`). Unknown parameters and
+            // extra bare segments still hard-error.
             if let Some(hidx) = head.as_ref().find('#') {
-                let frag = &head.as_ref()[hidx + 1..];
-                if frag.contains('&') || frag.contains('?') {
+                let frag = head.as_ref()[hidx + 1..].to_string();
+                if frag.contains('?') {
                     return Err(NameServerParseError::InvalidParams(format!(
-                        "invalid SNI fragment '#{frag}' in '{s}'"
+                        "invalid fragment '#{frag}' in '{s}'"
                     )));
                 }
-                // A DNS name never contains '=', so a fragment that does is
-                // the mihomo spelling of a per-entry parameter (`#h3=true`).
-                // `#` is SNI in meow-rs: say so instead of failing the TLS
-                // handshake on a nonsense server name later.
-                if frag.contains('=') {
-                    return Err(NameServerParseError::InvalidParams(format!(
-                        "invalid SNI fragment '#{frag}' in '{s}' — '#' is SNI on \
-                         tls://, https:// and quic:// entries; parameters go in the \
-                         '?' section (e.g. '?h3=true')"
-                    )));
+                let (bare, frag_disable, frag_h3) = parse_fragment_params(&frag, s)?;
+                disable_qtypes = frag_disable;
+                if let Some(h3) = frag_h3 {
+                    if query_h3.is_some() {
+                        return Err(NameServerParseError::InvalidParams(format!(
+                            "duplicate 'h3' parameter in '{s}'"
+                        )));
+                    }
+                    if !s.starts_with("https://") {
+                        return Err(NameServerParseError::InvalidParams(format!(
+                            "'h3' is only valid on https:// nameserver entries, got '{s}'"
+                        )));
+                    }
+                    query_h3 = Some(h3);
                 }
-                // `#P?proxy=Q` would be read by a mihomo migrant as a
-                // second proxy tag; in meow-rs `#` is SNI, so the pair is
-                // unresolvable — a bare fragment (no `.`, proxy-name
-                // shaped) next to an explicit `?proxy=` is refused loudly.
-                // `#dns.google?proxy=P` is the intended SNI+proxy form.
-                if query_proxy.is_some() && !frag.contains('.') {
-                    return Err(NameServerParseError::InvalidParams(format!(
-                        "'#{frag}' next to '?proxy=' is ambiguous — '#' on a \
-                         tls:///https:// entry is SNI in meow-rs, so a bare \
-                         fragment reads as a second proxy tag (a config bug). \
-                         Use a dotted SNI, e.g. '#dns.google?proxy=NAME'"
-                    )));
+                if let Some(bare) = bare {
+                    // `#P?proxy=Q`: a bare fragment (no `.`, proxy-name
+                    // shaped) next to an explicit `?proxy=` reads as a
+                    // second proxy tag — refuse loudly. A dotted SNI
+                    // next to `?proxy=` is the intended form.
+                    if query_proxy.is_some() && !bare.contains('.') {
+                        return Err(NameServerParseError::InvalidParams(format!(
+                            "'#{bare}' next to '?proxy=' is ambiguous — a bare \
+                             fragment reads as a second proxy tag (a config bug). \
+                             Use a dotted SNI, e.g. '#dns.google?proxy=NAME'"
+                        )));
+                    }
+                    fragment_candidate = Some(bare.clone());
+                    head = Cow::Owned(format!("{}#{bare}", &head.as_ref()[..hidx]));
+                } else {
+                    head = Cow::Owned(head.as_ref()[..hidx].to_string());
                 }
             }
         } else if s.contains('?') {
@@ -374,12 +435,20 @@ impl NameServerEntry {
         // consume it normally.
         if !is_encrypted_form {
             if let Some(idx) = head.as_ref().find('#') {
-                let proxy = head.as_ref()[idx + 1..].trim();
-                if proxy.is_empty() {
+                let frag = head.as_ref()[idx + 1..].trim().to_string();
+                if frag.is_empty() {
                     return Err(NameServerParseError::InvalidHost(s.to_string()));
                 }
+                // mihomo: `#DIRECT&disable-qtype-65=true` — bare segment
+                // is the routing tag, `k=v` segments are parameters.
+                let (bare, frag_disable, frag_h3) = parse_fragment_params(&frag, s)?;
+                if frag_h3.is_some() {
+                    return Err(NameServerParseError::InvalidParams(format!(
+                        "'h3' is only valid on https:// nameserver entries, got '{s}'"
+                    )));
+                }
                 let url = NameServerUrl::parse(&head.as_ref()[..idx])?;
-                if url == NameServerUrl::System {
+                if url == NameServerUrl::System && bare.is_some() {
                     return Err(NameServerParseError::InvalidParams(
                         "system nameservers use the system network and cannot be proxy-tagged"
                             .into(),
@@ -387,7 +456,9 @@ impl NameServerEntry {
                 }
                 return Ok(Self {
                     url,
-                    proxy: Some(proxy.to_string()),
+                    proxy: bare,
+                    disable_qtypes: frag_disable,
+                    fragment_candidate: None,
                 });
             }
         }
@@ -422,8 +493,97 @@ impl NameServerEntry {
         Ok(Self {
             url,
             proxy: query_proxy,
+            disable_qtypes,
+            fragment_candidate,
         })
     }
+}
+
+/// Split a mihomo nameserver fragment into its bare segment (routing
+/// tag / SNI candidate) and `k=v` parameters. Recognized parameters:
+/// `disable-qtype-<n>=true|false`, `disable-ipv4`, `disable-ipv6`
+/// (mihomo `wrapClientWithDisableTypes`) and `h3=true|false|prefer`.
+/// Anything else — an unknown key, a second bare segment — is a hard
+/// error rather than a silently dropped routing/privacy intent.
+fn parse_fragment_params(
+    frag: &str,
+    whole: &str,
+) -> Result<(Option<String>, Vec<u16>, Option<H3Policy>), NameServerParseError> {
+    let mut bare: Option<String> = None;
+    let mut disable_qtypes: Vec<u16> = Vec::new();
+    let mut h3: Option<H3Policy> = None;
+    for segment in frag.split('&') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = segment.split_once('=') else {
+            if bare.is_some() {
+                return Err(NameServerParseError::InvalidParams(format!(
+                    "invalid fragment '#{frag}' in '{whole}': more than one bare segment"
+                )));
+            }
+            bare = Some(segment.to_string());
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        let truthy = match value {
+            "true" => true,
+            "false" => false,
+            _ if key == "h3" => {
+                // handled below with its own value grammar
+                true
+            }
+            other => {
+                return Err(NameServerParseError::InvalidParams(format!(
+                    "invalid nameserver parameter '{key}={other}' in '{whole}' \
+                     (expected 'true' or 'false')"
+                )));
+            }
+        };
+        if let Some(num) = key.strip_prefix("disable-qtype-") {
+            let qtype: u16 = num.parse().map_err(|_| {
+                NameServerParseError::InvalidParams(format!(
+                    "invalid nameserver parameter '{key}' in '{whole}'"
+                ))
+            })?;
+            if truthy && !disable_qtypes.contains(&qtype) {
+                disable_qtypes.push(qtype);
+            }
+        } else if key == "disable-ipv4" {
+            if truthy && !disable_qtypes.contains(&1) {
+                disable_qtypes.push(1);
+            }
+        } else if key == "disable-ipv6" {
+            if truthy && !disable_qtypes.contains(&28) {
+                disable_qtypes.push(28);
+            }
+        } else if key == "h3" {
+            if h3.is_some() {
+                return Err(NameServerParseError::InvalidParams(format!(
+                    "duplicate 'h3' parameter in '{whole}'"
+                )));
+            }
+            h3 = Some(match value {
+                "true" => H3Policy::Force,
+                "false" => H3Policy::Off,
+                "prefer" => H3Policy::Prefer,
+                other => {
+                    return Err(NameServerParseError::InvalidParams(format!(
+                        "invalid 'h3' value '{other}' in '{whole}' (expected \
+                         'true', 'false' or 'prefer')"
+                    )));
+                }
+            });
+        } else {
+            return Err(NameServerParseError::InvalidParams(format!(
+                "unknown nameserver parameter '{key}' in '{whole}' (supported: \
+                 'disable-qtype-<n>', 'disable-ipv4', 'disable-ipv6', 'h3')"
+            )));
+        }
+    }
+    Ok((bare, disable_qtypes, h3))
 }
 
 // Decode only an already-isolated proxy value. Decoding before splitting the
@@ -1254,17 +1414,64 @@ mod tests {
         }
     }
 
-    /// `#h3=true` is the mihomo spelling of a per-entry parameter; `#` is SNI
-    /// here, so the fragment is refused with the fix spelled out.
+    /// `#h3=true` is the mihomo spelling of a per-entry parameter —
+    /// accepted as fragment parameters (sxppya compat), same as `?h3=`.
     #[test]
     #[cfg(feature = "encrypted")]
-    fn entry_h3_in_fragment_is_refused() {
-        match NameServerEntry::parse("https://dns.google/dns-query#h3=true") {
-            Err(NameServerParseError::InvalidParams(msg)) => {
-                assert!(msg.contains("'?' section"), "got: {msg}");
+    fn entry_h3_in_fragment_is_accepted() {
+        let e = NameServerEntry::parse("https://dns.google/dns-query#h3=true").unwrap();
+        match e.url {
+            NameServerUrl::Https { h3, sni, .. } => {
+                assert_eq!(h3, H3Policy::Force);
+                assert_eq!(sni, "dns.google");
             }
-            other => panic!("must be InvalidParams, got {other:?}"),
+            other => panic!("expected Https, got {other:?}"),
         }
+        assert!(e.proxy.is_none());
+        assert!(e.fragment_candidate.is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "encrypted")]
+    fn entry_mihomo_fragment_tag_and_disable_qtype() {
+        // `#香港` — bare fragment is a routing-tag candidate; it becomes
+        // the proxy only when it names a configured proxy/group.
+        let mut e = NameServerEntry::parse("https://dns.example.invalid/dns-query#香港").unwrap();
+        assert!(e.proxy.is_none());
+        assert_eq!(e.fragment_candidate.as_deref(), Some("香港"));
+        assert!(e.resolve_mihomo_fragment_tag(|name| name == "香港"));
+        assert_eq!(e.proxy.as_deref(), Some("香港"));
+        match &e.url {
+            NameServerUrl::Https { sni, .. } => {
+                assert_eq!(sni, "dns.example.invalid")
+            }
+            other => panic!("expected Https, got {other:?}"),
+        }
+        // Unknown bare fragment keeps the SNI meaning.
+        let mut e = NameServerEntry::parse("tls://8.8.8.8#dns.google").unwrap();
+        assert!(!e.resolve_mihomo_fragment_tag(|_| false));
+        assert!(e.proxy.is_none());
+        match &e.url {
+            NameServerUrl::Tls { sni, .. } => assert_eq!(sni, "dns.google"),
+            other => panic!("expected Tls, got {other:?}"),
+        }
+        // `#DIRECT&disable-qtype-65=true` on an encrypted entry.
+        let mut e = NameServerEntry::parse(
+            "https://dns.example.invalid/dns-query#DIRECT&disable-qtype-65=true",
+        )
+        .unwrap();
+        assert_eq!(e.disable_qtypes, vec![65]);
+        assert!(e.resolve_mihomo_fragment_tag(|_| false));
+        assert_eq!(e.proxy.as_deref(), Some("DIRECT"));
+        // Plain form with parameters.
+        let e = NameServerEntry::parse("223.5.5.5#DIRECT&disable-qtype-65=true").unwrap();
+        assert_eq!(e.proxy.as_deref(), Some("DIRECT"));
+        assert_eq!(e.disable_qtypes, vec![65]);
+        // Unknown fragment parameter still hard-errors.
+        assert!(matches!(
+            NameServerEntry::parse("https://h/dns-query#DIRECT&bogus=true"),
+            Err(NameServerParseError::InvalidParams(_))
+        ));
     }
 
     /// `quic://` carries the same proxy tag and SNI slot as the other

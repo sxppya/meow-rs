@@ -334,7 +334,10 @@ pub(super) async fn get_listeners(State(state): State<Arc<AppState>>) -> Json<se
                 "name": l.name,
                 "type": l.spec.type_name(),
             });
-            if !matches!(l.spec, meow_config::ListenerSpec::Tun(_)) {
+            if !matches!(
+                l.spec,
+                meow_config::ListenerSpec::Tun(_) | meow_config::ListenerSpec::Ebpf(_)
+            ) {
                 item["port"] = serde_json::json!(l.port);
                 item["listen"] = serde_json::json!(l.listen);
             }

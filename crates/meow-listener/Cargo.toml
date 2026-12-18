@@ -14,6 +14,20 @@ listener-http = ["dep:meow-tunnel"]
 listener-socks5 = ["dep:meow-tunnel", "dep:bytes"]
 listener-tproxy = ["dep:meow-tunnel"]
 listener-mixed = ["listener-http", "listener-socks5"]
+# eBPF inbound (`listeners: - type: ebpf`): local cgroup + shared
+# packet-rewrite data planes over vendored GPL-3.0 BPF objects
+# (assets/ebpf/), loaded with aya. aya and the netlink route deps are
+# target-gated to Linux/Android below; on other platforms the module
+# still compiles and `start_ebpf_listener` returns an unsupported error.
+listener-ebpf = [
+    "dep:meow-tunnel",
+    "dep:meow-config",
+    "dep:ipnet",
+    "dep:aya",
+    "dep:netlink-packet-core",
+    "dep:netlink-packet-route",
+    "dep:netlink-sys",
+]
 # lwIP from libc malloc instead of static pools (meow-lwip `libc-malloc`).
 # Weak dep — silently inert unless `listener-tun` also pulls lwip in.
 lwip-libc-malloc = ["lwip?/libc-malloc"]
@@ -198,11 +212,16 @@ windows-sys = { workspace = true, optional = true, features = [
 
 # listener-tun: global auto-route installs policy rules and a routing table
 # of its own over rtnetlink (`tun/policy_route.rs`). The same versions
-# route_manager already pulls in on Linux.
-[target.'cfg(target_os = "linux")'.dependencies]
+# route_manager already pulls in on Linux. listener-ebpf reuses them for
+# the token-prefix local routes (Android included: it is a Linux kernel
+# interface there too).
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 netlink-packet-core = { version = "0.9", optional = true }
 netlink-packet-route = { version = "0.33", optional = true }
 netlink-sys = { version = "0.8", optional = true }
+# listener-ebpf: BPF object loader (0.16 needs rustc 1.98, above the
+# workspace floor; 0.14 is the newest line that builds on it).
+aya = { version = "0.14", optional = true }
 
 [[test]]
 name = "ss_listener_integration"

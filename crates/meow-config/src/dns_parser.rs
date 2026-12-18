@@ -106,26 +106,41 @@ async fn parse_dns_with_system_hosts(
     // mihomo `prefer-h3`: applied to every `https://` entry before parsing,
     // so an entry that spells its own `?h3=` keeps the last word.
     let prefer_h3 = dns.prefer_h3.unwrap_or(false);
-    let main_urls = parse_nameserver_entries(&prefer_h3_list(
+    let mut main_urls = parse_nameserver_entries(&prefer_h3_list(
         dns.nameserver.as_deref().unwrap_or(&[]),
         prefer_h3,
     ))?;
-    let fallback_urls = parse_nameserver_entries(&prefer_h3_list(
+    let mut fallback_urls = parse_nameserver_entries(&prefer_h3_list(
         dns.fallback.as_deref().unwrap_or(&[]),
         prefer_h3,
     ))?;
-    let default_ns_urls = parse_nameserver_entries(&prefer_h3_list(
+    let mut default_ns_urls = parse_nameserver_entries(&prefer_h3_list(
         dns.default_nameserver.as_deref().unwrap_or(&[]),
         prefer_h3,
     ))?;
-    let proxy_ns_urls = parse_nameserver_entries(&prefer_h3_list(
+    let mut proxy_ns_urls = parse_nameserver_entries(&prefer_h3_list(
         dns.proxy_server_nameserver.as_deref().unwrap_or(&[]),
         prefer_h3,
     ))?;
-    let direct_ns_urls = parse_nameserver_entries(&prefer_h3_list(
+    let mut direct_ns_urls = parse_nameserver_entries(&prefer_h3_list(
         dns.direct_nameserver.as_deref().unwrap_or(&[]),
         prefer_h3,
     ))?;
+
+    // mihomo fragment tags (`https://host/dns-query#香港`, `#DIRECT&...`):
+    // a bare encrypted-entry fragment naming a configured proxy/group (or
+    // DIRECT) is a routing tag, not SNI. Resolve before every validation
+    // scan below — respect-rules tagging, reserved-tag and bootstrap
+    // checks must see the real tag. Unknown fragments keep SNI meaning.
+    for entry in main_urls
+        .iter_mut()
+        .chain(fallback_urls.iter_mut())
+        .chain(default_ns_urls.iter_mut())
+        .chain(proxy_ns_urls.iter_mut())
+        .chain(direct_ns_urls.iter_mut())
+    {
+        entry.resolve_mihomo_fragment_tag(|name| proxy_registry.contains_key(name));
+    }
 
     // The same `prefer-h3` rewrite for `nameserver-policy` values, which are
     // URL strings until the policy builder parses them. Computed *before* the
@@ -146,18 +161,24 @@ async fn parse_dns_with_system_hosts(
     // (H3 capability gate, reserved tag check, respect-rules bootstrap check,
     // and proxied QUIC hostname check). Unparseable entries fail inside
     // `build_nameserver_policy`.
-    let parsed_main_policy_entries: Vec<NameServerEntry> = effective_policy
+    let mut parsed_main_policy_entries: Vec<NameServerEntry> = effective_policy
         .iter()
         .flat_map(|map| map.values())
         .flat_map(|v| v.as_urls())
         .filter_map(|raw| NameServerEntry::parse(raw).ok())
         .collect();
-    let parsed_proxy_policy_entries: Vec<NameServerEntry> = effective_proxy_policy
+    let mut parsed_proxy_policy_entries: Vec<NameServerEntry> = effective_proxy_policy
         .iter()
         .flat_map(|map| map.values())
         .flat_map(|v| v.as_urls())
         .filter_map(|raw| NameServerEntry::parse(raw).ok())
         .collect();
+    for entry in parsed_main_policy_entries
+        .iter_mut()
+        .chain(parsed_proxy_policy_entries.iter_mut())
+    {
+        entry.resolve_mihomo_fragment_tag(|name| proxy_registry.contains_key(name));
+    }
 
     // A `prefer-h3` / `?h3=` entry needs a build that can speak QUIC. Reject
     // the config here — client construction would otherwise panic, which is a
@@ -645,6 +666,96 @@ async fn parse_dns_with_system_hosts(
 /// `rule-set:` / `geosite:` entries compile into matcher closures, matching
 /// mihomo's `parseDomain` domain-set imports (comma-separated names;
 /// provider names are case-sensitive; `rule-set:` must be domain/classical).
+fn build_fakeip_rule_skipper(
+    patterns: &[String],
+    geosite: Option<&Arc<meow_rules::geosite::GeositeDB>>,
+    rule_providers: &HashMap<String, Arc<RuleProvider>>,
+) -> Result<Skipper, anyhow::Error> {
+    let providers: HashMap<String, Arc<dyn RuleSet>> = rule_providers
+        .iter()
+        .map(|(name, provider)| (name.clone(), Arc::clone(provider) as Arc<dyn RuleSet>))
+        .collect();
+    let ctx = meow_rules::ParserContext {
+        geosite: geosite.cloned(),
+        ..Default::default()
+    };
+    let mut rules: Vec<(DomainMatcher, bool)> = Vec::new();
+    for (idx, raw) in patterns.iter().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Action is the target field: `MATCH,<action>` or
+        // `TYPE,<payload>,<action>[,params]`.
+        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        let ty = fields.first().copied().unwrap_or("").to_ascii_uppercase();
+        let action = if ty == "MATCH" {
+            fields.get(1).copied().unwrap_or("")
+        } else {
+            fields.get(2).copied().unwrap_or("")
+        };
+        let skip = if action.eq_ignore_ascii_case("real-ip") {
+            true
+        } else if action.eq_ignore_ascii_case("fake-ip") {
+            false
+        } else {
+            anyhow::bail!(
+                "dns.fake-ip-filter[{idx}] [{line}] error: invalid action '{action}', \
+                 must be 'fake-ip' or 'real-ip'"
+            );
+        };
+        if !matches!(
+            ty.as_str(),
+            "DOMAIN"
+                | "DOMAIN-SUFFIX"
+                | "DOMAIN-KEYWORD"
+                | "DOMAIN-REGEX"
+                | "DOMAIN-WILDCARD"
+                | "GEOSITE"
+                | "RULE-SET"
+                | "MATCH"
+        ) {
+            anyhow::bail!(
+                "dns.fake-ip-filter[{idx}] [{line}] error: rule type '{ty}' not \
+                 supported, only domain-based rules allowed"
+            );
+        }
+        if ty == "RULE-SET" {
+            let name = fields.get(1).copied().unwrap_or("");
+            match rule_providers.get(name) {
+                None => anyhow::bail!(
+                    "dns.fake-ip-filter[{idx}] [{line}] error: rule-set '{name}' not found"
+                ),
+                Some(provider) if provider.behavior == RuleSetBehavior::IpCidr => {
+                    anyhow::bail!(
+                        "dns.fake-ip-filter[{idx}] [{line}] error: rule-set behavior \
+                         is IpCidr, must be domain or classical"
+                    );
+                }
+                Some(provider) if provider.behavior == RuleSetBehavior::Classical => {
+                    warn!(
+                        "dns.fake-ip-filter: rule-set '{name}' is classical; \
+                         only domain rules within it will be matched"
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+        let rule = meow_rules::parse_rule_with_rule_sets(line, &ctx, &providers)
+            .map_err(|e| anyhow::anyhow!("dns.fake-ip-filter[{idx}] [{line}] error: {e}"))?;
+        if ty == "MATCH" {
+            rules.push((Arc::new(|_| true), skip));
+            continue;
+        }
+        let rule: Arc<dyn meow_common::Rule> = Arc::from(rule);
+        rules.push((
+            Arc::new(move |host: &str| rule.match_domain(host) == Some(true)),
+            skip,
+        ));
+    }
+    Ok(Skipper::with_rules(rules))
+}
+
 fn build_fakeip_skipper(
     dns: &crate::raw::RawDns,
     geosite: Option<&Arc<meow_rules::geosite::GeositeDB>>,
@@ -652,6 +763,17 @@ fn build_fakeip_skipper(
     strict: bool,
 ) -> Result<Skipper, anyhow::Error> {
     let patterns = dns.fake_ip_filter.as_deref().unwrap_or(&[]);
+    // `fake-ip-filter-mode: rule` — ordered domain rules whose target is
+    // the action (`real-ip` skips fake-IP, `fake-ip` keeps it), first
+    // match wins (mihomo `parseFakeIPRules`). Rule types are
+    // case-insensitive like the main `rules:` list.
+    if dns
+        .fake_ip_filter_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("rule"))
+    {
+        return build_fakeip_rule_skipper(patterns, geosite, rule_providers);
+    }
     let skipper_mode = match dns.fake_ip_filter_mode.as_deref() {
         Some("whitelist") | Some("white-list") => SkipperMode::WhiteList,
         Some("blacklist") | Some("black-list") | None => SkipperMode::BlackList,
@@ -1019,13 +1141,21 @@ fn prefer_h3_url(raw: &str, prefer_h3: bool) -> String {
     format!("{head}{separator}h3=prefer{fragment}")
 }
 
-/// `true` when any `?` section of `url` already sets an `h3` key.
+/// `true` when any `?` section — or the mihomo `#` fragment parameters —
+/// of `url` already sets an `h3` key.
 fn has_h3_parameter(url: &str) -> bool {
-    url.split('?')
+    let in_query = url
+        .split('?')
         .skip(1)
         .flat_map(|section| section.split('&'))
         .filter_map(|kv| kv.split_once('='))
-        .any(|(k, _)| k.trim().eq_ignore_ascii_case("h3"))
+        .any(|(k, _)| k.trim().eq_ignore_ascii_case("h3"));
+    let in_fragment = url.split_once('#').is_some_and(|(_, frag)| {
+        frag.split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .any(|(k, _)| k.trim().eq_ignore_ascii_case("h3"))
+    });
+    in_query || in_fragment
 }
 
 /// A `k=v` segment names a nameserver parameter key (`proxy` / `h3`).
@@ -1094,6 +1224,53 @@ pub fn dns_needs_rule_providers(raw: &crate::raw::RawConfig) -> bool {
     dns_policy_keys(raw)
         .flat_map(expand_policy_keys)
         .any(|key| key.to_ascii_lowercase().starts_with("rule-set:"))
+        || fake_ip_rule_mode_refs(raw).0
+}
+
+/// Runtime refs hidden in `fake-ip-filter-mode: rule` entries:
+/// `(needs_rule_providers, geosite_categories)`. The entries are rule
+/// lines (`Rule-Set,cn,real-ip`, `GEOSITE,cn,real-ip`), not `rule-set:` /
+/// `geosite:` domain-set imports, so the policy-key scan above cannot see
+/// them — without this, the provider set handed to `parse_dns` would be
+/// empty and every `Rule-Set` entry would fail as not found.
+pub(crate) fn fake_ip_rule_mode_refs(raw: &crate::raw::RawConfig) -> (bool, Vec<String>) {
+    let Some(dns) = raw.dns.as_ref() else {
+        return (false, Vec::new());
+    };
+    if !dns
+        .fake_ip_filter_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("rule"))
+    {
+        return (false, Vec::new());
+    }
+    let Some(entries) = active_fake_ip_filter(raw) else {
+        return (false, Vec::new());
+    };
+    let mut needs_providers = false;
+    let mut categories = Vec::new();
+    for entry in entries {
+        let mut fields = entry.split(',').map(str::trim);
+        let ty = fields.next().unwrap_or("").to_ascii_uppercase();
+        match ty.as_str() {
+            "RULE-SET" => needs_providers = true,
+            "GEOSITE" => {
+                if let Some(category) = fields.next() {
+                    let category = category
+                        .split('@')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !category.is_empty() {
+                        categories.push(category);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (needs_providers, categories)
 }
 
 /// Domain conditions that require candidate-generation provider/geosite state
@@ -1515,7 +1692,14 @@ fn build_policy_bootstrap_clients(
         .filter(|entry| entry.proxy.is_none())
         .filter(|entry| entry.url.needs_bootstrap().is_none())
         .filter(|entry| !matches!(entry.url, NameServerUrl::RCode { .. }))
-        .map(|entry| Resolver::build_single_resolver(&entry.url, &empty_resolved))
+        .map(|entry| {
+            Resolver::build_single_resolver_with_proxy_disable(
+                &entry.url,
+                &empty_resolved,
+                None,
+                entry.disable_qtypes.clone(),
+            )
+        })
         .collect()
 }
 
@@ -1533,28 +1717,12 @@ async fn build_policy_resolvers(
     let mut resolvers = Vec::new();
     for url_str in &url_strs {
         match NameServerEntry::parse(url_str) {
-            Ok(entry) => {
-                // Migration aid identical to the main/fallback path in
-                // `Resolver::new_with_bootstrap_with_proxies`: `#X` on a
-                // tls:///https:// entry is SNI, so a migrated config that
-                // meant it as a proxy tag warns here instead of silently
-                // losing its routing intent.
-                if entry.proxy.is_none() {
-                    let sni = match &entry.url {
-                        NameServerUrl::Tls { sni, .. } | NameServerUrl::Https { sni, .. } => {
-                            sni.as_str()
-                        }
-                        _ => "",
-                    };
-                    if !sni.is_empty() && proxy_registry.contains_key(sni) {
-                        warn!(
-                            "nameserver-policy entry '{}': URL '{}' looks like it tags proxy \
-                             '{}' with '#': `#X` on encrypted entries is SNI — did you mean \
-                             `?proxy=X`?",
-                            key, url_str, sni
-                        );
-                    }
-                }
+            Ok(mut entry) => {
+                // mihomo fragment tag: `#<group>` naming a configured
+                // proxy/group (or DIRECT) routes through it; an unknown
+                // fragment keeps its SNI meaning.
+                entry.resolve_mihomo_fragment_tag(|name| proxy_registry.contains_key(name));
+                let disable_qtypes = entry.disable_qtypes.clone();
                 // `#PROXY` fragment / `?proxy=` parameter: resolve the
                 // tag to a registry handle *before* deciding whether to
                 // skip local bootstrap — only a tag that resolved keeps
@@ -1563,6 +1731,9 @@ async fn build_policy_resolvers(
                 // path does — under `strict` that silent downgrade is a
                 // hard error instead (issue #533 review).
                 let proxy = match entry.proxy.as_deref() {
+                    // `#DIRECT` with no DIRECT handle in the registry is
+                    // still just a direct dial.
+                    Some("DIRECT") if !proxy_registry.contains_key("DIRECT") => None,
                     Some(name) => match proxy_registry.get(name).cloned() {
                         Some(handle) => Some(handle),
                         None if strict => {
@@ -1646,8 +1817,12 @@ async fn build_policy_resolvers(
                 let Some(url) = url else {
                     continue;
                 };
-                let resolver =
-                    Resolver::build_single_resolver_with_proxy(&url, &empty_resolved, proxy);
+                let resolver = Resolver::build_single_resolver_with_proxy_disable(
+                    &url,
+                    &empty_resolved,
+                    proxy,
+                    disable_qtypes,
+                );
                 resolvers.push(resolver);
             }
             Err(e) => {
@@ -4666,6 +4841,18 @@ mod tests {
         )
         .unwrap();
         assert!(dns_needs_rule_providers(&raw));
+        // Rule-mode entries are rule lines, not domain-set imports — the
+        // provider/geosite discovery must still see them.
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter-mode: rule\n  fake-ip-filter:\n    - 'Rule-Set,cn,real-ip'\n    - 'GEOSITE,private,real-ip'\n    - 'Match,fake-ip'\n",
+        )
+        .unwrap();
+        assert!(dns_needs_rule_providers(&raw));
+        assert!(crate::dns_policy_uses_geosite(&raw));
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter:\n    - 'rule-set:ads,private,cn'\n    - 'geosite:cn'\n",
+        )
+        .unwrap();
         let keys: Vec<&str> = dns_policy_keys(&raw).collect();
         assert!(keys.contains(&"rule-set:ads,private,cn"), "{keys:?}");
         assert!(keys.contains(&"geosite:cn"), "{keys:?}");
@@ -5036,6 +5223,35 @@ mod tests {
         providers["live"].refresh().await.expect("refresh succeeds");
         assert!(dns.resolver.fake_ip_active_for("old.example.com"));
         assert!(!dns.resolver.fake_ip_active_for("new.example.com"));
+    }
+
+    #[test]
+    fn fake_ip_filter_rule_mode_case_insensitive_and_ordered() {
+        let providers =
+            inline_rule_providers(&[("cn", "domain", vec!["+.example.cn".to_string()])]);
+        let patterns: Vec<String> = [
+            "Rule-Set,cn,real-ip",
+            "Domain-Suffix,example.com,real-ip",
+            "Match,fake-ip",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let skipper = build_fakeip_rule_skipper(&patterns, None, &providers).unwrap();
+        assert!(skipper.should_skip("a.example.cn"));
+        assert!(skipper.should_skip("a.example.com"));
+        assert!(!skipper.should_skip("a.other.test"));
+
+        for bad in [
+            "Domain-Suffix,example.com,bogus",
+            "Dst-Port,443,real-ip",
+            "Rule-Set,missing,real-ip",
+        ] {
+            assert!(
+                build_fakeip_rule_skipper(&[bad.to_string()], None, &providers).is_err(),
+                "{bad} must error"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5576,15 +5792,11 @@ mod tests {
         );
     }
 
-    /// The migration aid: `#X` on an encrypted entry is SNI — when `X`
-    /// names a real proxy the config almost certainly meant `?proxy=X`.
-    /// Assert the warn fires (scoped capture, same pattern as
-    /// `duplicate_leaf_name_warns` in lib.rs). `with_default` is a
-    /// thread-local scope, so the future must be *driven* inside it —
-    /// `block_on` from a sync test, not `.await` on a tokio test.
+    /// mihomo fragment tag: `#X` on an encrypted policy entry naming a
+    /// configured proxy routes through that proxy (no SNI warn).
     #[cfg(feature = "dns-encrypted")]
     #[test]
-    fn policy_resolver_sni_matching_proxy_name_warns() {
+    fn policy_resolver_fragment_matching_proxy_name_tags_proxy() {
         crate::test_support::install_global_discard_subscriber();
         #[derive(Clone)]
         struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -5624,7 +5836,7 @@ mod tests {
             .build()
             .expect("current_thread runtime");
         crate::test_support::install_global_discard_subscriber();
-        tracing::subscriber::with_default(subscriber, || {
+        let clients = tracing::subscriber::with_default(subscriber, || {
             rt.block_on(build_policy_resolvers(
                 "geosite:gfw",
                 &value,
@@ -5633,27 +5845,28 @@ mod tests {
                 false,
                 false,
             ))
-            .expect("SNI-fragment entry builds (fragment is SNI, not a proxy tag)");
+            .expect("fragment-tag entry builds")
         });
+        assert_eq!(clients.len(), 1);
+        assert!(
+            clients[0].is_proxied(),
+            "#Proxy fragment naming a configured proxy must tag the client"
+        );
 
         let captured = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
         assert!(
-            captured.contains("did you mean `?proxy=X`"),
-            "SNI matching a proxy name must warn; got: {captured}"
+            !captured.contains("did you mean"),
+            "fragment tag must not warn as SNI; got: {captured}"
         );
     }
 
-    /// The same migration aid on the main path: `nameserver`,
-    /// `fallback`, and `proxy-server-nameserver` all flow through
-    /// `Resolver::new_with_bootstrap_with_proxies` (`parse_dns` call
-    /// sites), whose `#X`-is-SNI check warns when `X` names a configured
-    /// proxy. Drive a full `parse_dns` so both call sites are covered,
-    /// and assert the warn fires once per offending entry — three in
-    /// total. Same scoped-capture pattern as
-    /// `policy_resolver_sni_matching_proxy_name_warns`.
+    /// The same fragment-tag semantics on the main path: `nameserver`,
+    /// `fallback`, and `proxy-server-nameserver` entries with `#Proxy`
+    /// build as proxied upstreams with no SNI warning. Drive a full
+    /// `parse_dns` so all call sites are covered.
     #[cfg(feature = "dns-encrypted")]
     #[test]
-    fn main_path_sni_matching_proxy_name_warns() {
+    fn main_path_fragment_matching_proxy_name_tags_proxy() {
         crate::test_support::install_global_discard_subscriber();
         #[derive(Clone)]
         struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -5687,9 +5900,8 @@ mod tests {
                 addr: String::new(),
             }),
         );
-        // One `#Proxy`-SNI encrypted entry per field — every one must
-        // warn exactly once (`fallback-filter.geoip: false` only keeps
-        // an unrelated missing-MMDB warn out of the capture).
+        // One `#Proxy` encrypted entry per field (`fallback-filter.geoip:
+        // false` only keeps an unrelated missing-MMDB warn out).
         let raw: RawConfig = serde_saphyr::from_str(
             "dns:\n  enable: true\n  nameserver:\n    - tls://8.8.4.4#Proxy\n  fallback:\n    - https://8.8.4.4/dns-query#Proxy\n  fallback-filter:\n    geoip: false\n  proxy-server-nameserver:\n    - tls://1.1.1.1#Proxy\n",
         )
@@ -5709,14 +5921,13 @@ mod tests {
                 &HashMap::new(),
                 None,
             ))
-            .expect("`#X` SNI entries still build — the warn is advisory");
+            .expect("`#Proxy` fragment entries build as proxied upstreams");
         });
 
         let captured = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
-        assert_eq!(
-            captured.matches("did you mean `?proxy=X`").count(),
-            3,
-            "nameserver + fallback + proxy-server-nameserver must each warn once; got: {captured}"
+        assert!(
+            !captured.contains("did you mean"),
+            "fragment tags must not warn as SNI; got: {captured}"
         );
     }
 

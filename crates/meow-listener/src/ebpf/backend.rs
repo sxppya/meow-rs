@@ -1,0 +1,1268 @@
+//! Linux/Android data-plane backends: aya object loading, raw map
+//! access, cgroup/shared/fakeip-icmp program attach, and the host
+//! plumbing (local token routes, `route_localnet`, memlock) around
+//! them. Every failure is a readable `String` error — the BPF syscall
+//! may be seccomp-blocked or the process may lack CAP_BPF/CAP_NET_ADMIN,
+//! and none of that may panic.
+
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::fs::File;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::sync::Arc;
+
+use aya::maps::{Map, MapData};
+use aya::programs::tc::{NlOptions, TcAttachOptions};
+use aya::programs::{
+    tc, CgroupAttachMode, CgroupSock, CgroupSockAddr, SchedClassifier, TcAttachType,
+};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use meow_config::ebpf_listener::{EbpfLocalConfig, EbpfSharedConfig};
+use tracing::{info, warn};
+
+use super::abi::*;
+use super::elf_patch::{prepare_object, MapSpec};
+use super::objects;
+
+/// Turn a BPF-load/attach failure into an actionable message. The
+/// original error is always included; the hint names the usual causes
+/// for the errno shapes aya surfaces.
+pub(crate) fn explain_bpf_error(what: &str, err: &dyn std::fmt::Display) -> String {
+    let text = err.to_string();
+    let hint = if text.contains("failed to create map")
+        || text.contains("Operation not permitted")
+        || text.contains("Permission denied")
+        || text.contains("os error 1)")
+        || text.contains("os error 13)")
+    {
+        " — eBPF needs root or CAP_BPF+CAP_NET_ADMIN (CAP_SYS_ADMIN on older kernels); \
+         also check kernel.unprivileged_bpf_disabled, SELinux/seccomp policy, and \
+         (Android) whether the cgroup hierarchy is writable"
+    } else if text.contains("Function not implemented") || text.contains("os error 38)") {
+        " — the kernel lacks BPF syscall / cgroup BPF support (CONFIG_BPF_SYSCALL, \
+         CONFIG_CGROUP_BPF) or the syscall is seccomp-blocked"
+    } else if text.contains("Invalid argument") || text.contains("os error 22)") {
+        " — the kernel rejected the program/map (too old for the hook or map type, \
+         or a verifier rejection; cgroup sock_release needs >= 5.7-era kernels, \
+         LPM trie >= 4.20, ringbuf >= 5.8)"
+    } else if text.contains("Cannot allocate memory") || text.contains("os error 12)") {
+        " — map allocation hit the memlock limit; raise RLIMIT_MEMLOCK or run as root"
+    } else {
+        ""
+    };
+    format!("{what}: {text}{hint}")
+}
+
+fn raise_memlock_limit() {
+    // Best effort: modern kernels charge BPF memory to the cgroup, but
+    // older ones enforce RLIMIT_MEMLOCK per map. Failure is not fatal —
+    // map creation reports the real error if it matters.
+    let limit = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: plain rlimit struct, valid resource constant.
+    unsafe {
+        libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit);
+    }
+}
+
+/// One BPF map accessed through the raw `bpf(2)` syscall. aya's typed
+/// maps would force `Pod` impls and `&mut` for writes; the listener
+/// tasks share maps across threads and only ever move byte strings, so
+/// a thin syscall wrapper over the aya-owned fd is simpler and keeps
+/// the ABI encoding in `abi.rs`.
+pub(crate) struct RawMap {
+    name: String,
+    data: MapData,
+}
+
+const BPF_MAP_LOOKUP_ELEM: libc::c_int = 1;
+const BPF_MAP_UPDATE_ELEM: libc::c_int = 2;
+const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
+const BPF_MAP_GET_NEXT_KEY: libc::c_int = 4;
+
+impl RawMap {
+    fn fd(&self) -> RawFd {
+        self.data.fd().as_fd().as_raw_fd()
+    }
+
+    fn syscall(&self, cmd: libc::c_int, key: *const u8, value: *mut u8) -> io::Result<()> {
+        // union bpf_attr, map-elem arm: map_fd @0, key @8, value/next_key
+        // @16, flags @24. The full 128 B union is passed zeroed.
+        let mut attr = [0u8; 128];
+        attr[0..4].copy_from_slice(&(self.fd() as u32).to_ne_bytes());
+        attr[8..16].copy_from_slice(&(key as usize as u64).to_ne_bytes());
+        attr[16..24].copy_from_slice(&(value as usize as u64).to_ne_bytes());
+        // SAFETY: attr layout matches linux/bpf.h; key/value point at
+        // caller buffers sized to the map's key/value sizes.
+        let ret = unsafe { libc::syscall(libc::SYS_bpf, cmd, attr.as_mut_ptr(), attr.len()) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(crate) fn lookup(&self, key: &[u8], value_len: usize) -> io::Result<Option<Vec<u8>>> {
+        let mut value = vec![0u8; value_len];
+        match self.syscall(BPF_MAP_LOOKUP_ELEM, key.as_ptr(), value.as_mut_ptr()) {
+            Ok(()) => Ok(Some(value)),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn update(&self, key: &[u8], value: &[u8]) -> io::Result<()> {
+        self.syscall(BPF_MAP_UPDATE_ELEM, key.as_ptr(), value.as_ptr().cast_mut())
+    }
+
+    pub(crate) fn delete(&self, key: &[u8]) -> io::Result<bool> {
+        match self.syscall(BPF_MAP_DELETE_ELEM, key.as_ptr(), std::ptr::null_mut()) {
+            Ok(()) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Next key after `prev` (`None` = first), for janitor scans.
+    pub(crate) fn next_key(
+        &self,
+        prev: Option<&[u8]>,
+        key_len: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let mut next = vec![0u8; key_len];
+        let prev_ptr = prev.map_or(std::ptr::null(), <[u8]>::as_ptr);
+        match self.syscall(BPF_MAP_GET_NEXT_KEY, prev_ptr, next.as_mut_ptr()) {
+            Ok(()) => Ok(Some(next)),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Collect up to `budget` keys. Scan errors abort with the keys
+    /// gathered so far dropped — the janitor retries next round.
+    pub(crate) fn collect_keys(&self, key_len: usize, budget: usize) -> io::Result<Vec<Vec<u8>>> {
+        let mut keys = Vec::new();
+        let mut prev: Option<Vec<u8>> = None;
+        while keys.len() < budget {
+            match self.next_key(prev.as_deref(), key_len)? {
+                Some(key) => {
+                    prev = Some(key.clone());
+                    keys.push(key);
+                }
+                None => break,
+            }
+        }
+        Ok(keys)
+    }
+
+    fn put(&self, key: &[u8], value: &[u8]) -> Result<(), String> {
+        self.update(key, value)
+            .map_err(|e| explain_bpf_error(&format!("populate eBPF map {}", self.name), &e))
+    }
+}
+
+/// A loaded aya object plus the maps taken out of it for raw access.
+/// Dropping detaches every program link and closes every map.
+pub(crate) struct LoadedObject {
+    ebpf: aya::Ebpf,
+    maps: HashMap<String, Arc<RawMap>>,
+}
+
+impl LoadedObject {
+    pub(crate) fn map(&self, name: &str) -> Arc<RawMap> {
+        // Spec tables and populate code name the same maps; a miss here
+        // is a programming error the spec-drift tests already exclude,
+        // but stay panic-free: hand back a map that errors on use is
+        // not possible, so this is the one expect in the module.
+        self.maps
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("eBPF map {name} was not taken from the object"))
+    }
+}
+
+fn load_object(object: &[u8], specs: &[MapSpec], what: &str) -> Result<LoadedObject, String> {
+    let prepared =
+        prepare_object(object, specs).map_err(|e| format!("prepare {what} BPF object: {e}"))?;
+    raise_memlock_limit();
+    // aya wants the object buffer 4-byte aligned; a Vec<u8> usually is,
+    // but guarantee it through a u32 backing store.
+    let mut aligned = vec![0u32; prepared.len().div_ceil(4)];
+    // SAFETY: aligned has room for prepared.len() bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            prepared.as_ptr(),
+            aligned.as_mut_ptr().cast::<u8>(),
+            prepared.len(),
+        );
+    }
+    // SAFETY: same allocation, length is the prepared object length.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(aligned.as_ptr().cast::<u8>(), prepared.len()) };
+    let mut ebpf = aya::EbpfLoader::new()
+        .load(bytes)
+        .map_err(|e| explain_bpf_error(&format!("load {what} BPF object"), &e))?;
+    let mut maps = HashMap::new();
+    for spec in specs {
+        let Some(map) = ebpf.take_map(spec.name) else {
+            return Err(format!(
+                "load {what} BPF object: map {} missing after load",
+                spec.name
+            ));
+        };
+        let data = match map {
+            Map::Array(d)
+            | Map::ArrayOfMaps(d)
+            | Map::BloomFilter(d)
+            | Map::CgroupArray(d)
+            | Map::CgroupStorage(d)
+            | Map::CgrpStorage(d)
+            | Map::CpuMap(d)
+            | Map::DevMap(d)
+            | Map::DevMapHash(d)
+            | Map::HashMap(d)
+            | Map::HashOfMaps(d)
+            | Map::InodeStorage(d)
+            | Map::LpmTrie(d)
+            | Map::LruHashMap(d)
+            | Map::PerCpuArray(d)
+            | Map::PerCpuCgroupStorage(d)
+            | Map::PerCpuHashMap(d)
+            | Map::PerCpuLruHashMap(d)
+            | Map::PerfEventArray(d)
+            | Map::ProgramArray(d)
+            | Map::Queue(d)
+            | Map::ReusePortSockArray(d)
+            | Map::RingBuf(d)
+            | Map::SockHash(d)
+            | Map::SockMap(d)
+            | Map::SkStorage(d)
+            | Map::Stack(d)
+            | Map::StackTraceMap(d)
+            | Map::Unsupported(d)
+            | Map::XskMap(d) => d,
+        };
+        maps.insert(
+            spec.name.to_string(),
+            Arc::new(RawMap {
+                name: spec.name.to_string(),
+                data,
+            }),
+        );
+    }
+    Ok(LoadedObject { ebpf, maps })
+}
+
+/// Snapshot of this host's interface addresses (loopback included),
+/// for the host-address bypass tables. Upstream refreshes these on
+/// interface changes; we snapshot at start (documented divergence).
+pub(crate) fn host_addresses() -> Vec<IpAddr> {
+    let mut addrs = Vec::new();
+    // SAFETY: getifaddrs list walked and freed within this scope.
+    unsafe {
+        let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifaddrs) != 0 {
+            return addrs;
+        }
+        let mut cur = ifaddrs;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() {
+                match (*ifa.ifa_addr).sa_family as i32 {
+                    libc::AF_INET => {
+                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        addrs.push(IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(
+                            sa.sin_addr.s_addr,
+                        ))));
+                    }
+                    libc::AF_INET6 => {
+                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                        addrs.push(IpAddr::V6(std::net::Ipv6Addr::from(sa.sin6_addr.s6_addr)));
+                    }
+                    _ => {}
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifaddrs);
+    }
+    addrs.sort();
+    addrs.dedup();
+    addrs
+}
+
+fn split_host(addrs: &[IpAddr]) -> (Vec<Ipv4Net>, Vec<Ipv6Net>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in addrs {
+        match addr.to_canonical() {
+            IpAddr::V4(ip) => {
+                if let Ok(net) = Ipv4Net::new(ip, 32) {
+                    v4.push(net);
+                }
+            }
+            IpAddr::V6(ip) => {
+                if let Ok(net) = Ipv6Net::new(ip, 128) {
+                    v6.push(net);
+                }
+            }
+        }
+    }
+    (v4, v6)
+}
+
+fn put_lpm4(map: &RawMap, nets: &[Ipv4Net]) -> Result<(), String> {
+    for net in nets {
+        map.put(&lpm4_key(*net), &[1])?;
+    }
+    Ok(())
+}
+
+fn put_lpm6(map: &RawMap, nets: &[Ipv6Net]) -> Result<(), String> {
+    for net in nets {
+        map.put(&lpm6_key(*net), &[1])?;
+    }
+    Ok(())
+}
+
+fn put_prefix_pair(
+    object: &LoadedObject,
+    v4_name: &str,
+    v6_name: &str,
+    prefixes: &[IpNet],
+    capacity: u32,
+    what: &str,
+) -> Result<(usize, usize), String> {
+    let (v4, v6) = compile_prefixes(prefixes);
+    if v4.len() > capacity as usize || v6.len() > capacity as usize {
+        return Err(format!(
+            "{what} exceeds eBPF map capacity ({capacity} entries per family): \
+             {} IPv4 + {} IPv6 prefixes",
+            v4.len(),
+            v6.len()
+        ));
+    }
+    put_lpm4(&object.map(v4_name), &v4)?;
+    put_lpm6(&object.map(v6_name), &v6)?;
+    Ok((v4.len(), v6.len()))
+}
+
+fn put_ports(
+    object: &LoadedObject,
+    name: &str,
+    ranges: &[meow_config::ebpf_listener::EbpfPortRange],
+    enable_tcp: bool,
+    enable_udp: bool,
+) -> Result<bool, String> {
+    let entries = compile_port_entries(ranges, enable_tcp, enable_udp)?;
+    let map = object.map(name);
+    for (protocol, port) in &entries {
+        map.put(&port_key(*protocol, *port), &[1])?;
+    }
+    Ok(!entries.is_empty())
+}
+
+/// Socket cookie (`SO_COOKIE`) for self-bypass registration.
+pub(crate) fn socket_cookie(fd: BorrowedFd<'_>) -> io::Result<u64> {
+    let mut cookie: u64 = 0;
+    let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+    // SAFETY: cookie/len are valid out-params for SO_COOKIE.
+    let ret = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_COOKIE,
+            (&mut cookie as *mut u64).cast(),
+            &mut len,
+        )
+    };
+    if ret == 0 {
+        Ok(cookie)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Everything the cgroup backend needs that is not in the typed config.
+pub(crate) struct CgroupParams<'a> {
+    pub config: &'a EbpfLocalConfig,
+    pub enable_tcp: bool,
+    pub enable_udp: bool,
+    pub udp_timeout: u64,
+    pub listener_port: u16,
+    pub token_v4: Ipv4Net,
+    pub token_v6: Option<Ipv6Net>,
+    pub bypass_prefixes: &'a [IpNet],
+    pub fakeip_v4: Option<Ipv4Net>,
+    pub fakeip_v6: Option<Ipv6Net>,
+    pub host_addrs: &'a [IpAddr],
+    /// include-uid with include-android-user already expanded.
+    pub include_uid: Vec<meow_config::ebpf_listener::EbpfUidRange>,
+}
+
+pub(crate) struct CgroupBackend {
+    object: LoadedObject,
+    // Keeps the cgroup directory fd alive for the links' lifetime.
+    _cgroup_dir: File,
+}
+
+impl CgroupBackend {
+    pub(crate) fn start(params: &CgroupParams<'_>) -> Result<Self, String> {
+        let config = params.config;
+        let (uid_entries, uid_default_bypass) =
+            compile_uid_policy(&params.include_uid, &config.exclude_uid)?;
+        let specs = objects::cgroup_map_specs(
+            params.enable_tcp,
+            params.enable_udp,
+            config.state_capacity,
+            uid_entries.len(),
+        );
+        let mut object = load_object(objects::CGROUP_OBJECT, &specs, "cgroup")?;
+
+        // Policy tables first, control last: the programs only run
+        // once attached, but a half-populated table must never be
+        // observable if attach ordering changes.
+        let (bypass4, bypass6) = put_prefix_pair(
+            &object,
+            "cgroup_bypass_ipv4",
+            "cgroup_bypass_ipv6",
+            params.bypass_prefixes,
+            objects::MAX_BYPASS_CIDR_ENTRIES,
+            "local bypass CIDR policy",
+        )?;
+        put_prefix_pair(
+            &object,
+            "cgroup_local_force_ipv4",
+            "cgroup_local_force_ipv6",
+            &config.bypass_exclude,
+            objects::MAX_BYPASS_EXCLUDE_ENTRIES,
+            "local bypass-exclude",
+        )?;
+        let (host4, host6) = split_host(params.host_addrs);
+        put_lpm4(&object.map("cgroup_host_ipv4"), &host4)?;
+        put_lpm6(&object.map("cgroup_host_ipv6"), &host6)?;
+        let bypass_port = put_ports(
+            &object,
+            "cgroup_bypass_port",
+            &config.bypass_port,
+            params.enable_tcp,
+            params.enable_udp,
+        )?;
+        let uid_map = object.map("cgroup_uid_policy");
+        for (prefixlen, uid) in &uid_entries {
+            uid_map.put(&uid_lpm_key(*prefixlen, *uid), &[1])?;
+        }
+
+        let ipv6 = params.token_v6.is_some();
+        let mut flags = CG_FLAG_IPV4;
+        if params.enable_tcp {
+            flags |= CG_FLAG_TCP;
+        }
+        if params.enable_udp {
+            flags |= CG_FLAG_UDP | CG_FLAG_UDP_FLOW;
+        }
+        if ipv6 {
+            flags |= CG_FLAG_IPV6;
+        }
+        if !uid_entries.is_empty() || uid_default_bypass {
+            flags |= CG_FLAG_UID_POLICY;
+        }
+        if uid_default_bypass {
+            flags |= CG_FLAG_UID_DEFAULT_BYPASS;
+        }
+        if bypass4 > 0 {
+            flags |= CG_FLAG_BYPASS_IPV4;
+        }
+        if bypass6 > 0 && ipv6 {
+            flags |= CG_FLAG_BYPASS_IPV6;
+        }
+        if config.bypass_private_address {
+            flags |= CG_FLAG_BYPASS_PRIVATE;
+        }
+        if !host4.is_empty() {
+            flags |= CG_FLAG_HOST_IPV4;
+        }
+        if ipv6 && !host6.is_empty() {
+            flags |= CG_FLAG_HOST_IPV6;
+        }
+        if params.fakeip_v4.is_some() {
+            flags |= CG_FLAG_FAKEIP_IPV4;
+        }
+        if params.fakeip_v6.is_some() {
+            flags |= CG_FLAG_FAKEIP_IPV6;
+        }
+        if bypass_port {
+            flags |= CG_FLAG_BYPASS_PORT;
+        }
+        let host_mask = (1u32 << (32 - params.token_v4.prefix_len())) - 1;
+        let (fakeip4_prefix, fakeip4_mask) = fakeip4_fields(params.fakeip_v4);
+        let (fakeip6_prefix, fakeip6_mask) = fakeip6_fields(params.fakeip_v6);
+        let mut control = CgroupControl {
+            flags,
+            udp_timeout_seconds: u32::try_from(params.udp_timeout).unwrap_or(u32::MAX),
+            redirect_ipv4_prefix: u32::from(params.token_v4.network()) & !host_mask,
+            redirect_ipv4_host_mask: host_mask,
+            listener_port: params.listener_port,
+            dns_mode: dns_mode_value(config.dns_mode),
+            fakeip_ipv4_prefix: fakeip4_prefix,
+            fakeip_ipv4_mask: fakeip4_mask,
+            fakeip_ipv6_prefix: fakeip6_prefix,
+            fakeip_ipv6_mask: fakeip6_mask,
+            ..CgroupControl::default()
+        };
+        if let Some(token_v6) = params.token_v6 {
+            control
+                .redirect_ipv6_prefix
+                .copy_from_slice(&token_v6.network().octets()[..8]);
+        }
+        object
+            .map("cgroup_control")
+            .put(&0u32.to_ne_bytes(), &control.to_bytes())?;
+
+        let cgroup_path = config
+            .cgroup_path
+            .clone()
+            .unwrap_or_else(|| "/sys/fs/cgroup".to_string());
+        if config.cgroup_path.is_none()
+            && !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
+        {
+            return Err(
+                "local cgroup eBPF: /sys/fs/cgroup is not a cgroup v2 hierarchy \
+                 (no cgroup.controllers); set local.cgroup-path to the cgroup v2 \
+                 directory to attach to (on Android this is usually under \
+                 /sys/fs/cgroup with the netd hierarchy — netd takeover is not \
+                 ported, attach explicitly)"
+                    .into(),
+            );
+        }
+        let cgroup_dir = File::open(&cgroup_path)
+            .map_err(|e| format!("local cgroup eBPF: open cgroup path {cgroup_path}: {e}"))?;
+
+        let suffix = if params.enable_tcp && !params.enable_udp {
+            "_tcp"
+        } else if !params.enable_tcp && params.enable_udp {
+            "_udp"
+        } else {
+            ""
+        };
+        let mut sock_addr_programs: Vec<String> = vec![format!("sb_ebpf_conn4_cookie{suffix}")];
+        if params.enable_udp {
+            sock_addr_programs.push("sb_ebpf_udp4_cookie".into());
+            sock_addr_programs.push("sb_ebpf_urcv4_c".into());
+        }
+        if ipv6 {
+            sock_addr_programs.push(format!("sb_ebpf_conn6_cookie{suffix}"));
+            if params.enable_udp {
+                sock_addr_programs.push("sb_ebpf_udp6_cookie".into());
+                sock_addr_programs.push("sb_ebpf_urcv6_c".into());
+            }
+        } else {
+            // IPv4-mapped destinations on v6 sockets still need the
+            // mapped variants or they escape interception.
+            sock_addr_programs.push(format!("sb_ebpf_conn6_mapped_cookie{suffix}"));
+            if params.enable_udp {
+                sock_addr_programs.push("sb_ebpf_udp6_mapped_cookie".into());
+                sock_addr_programs.push("sb_ebpf_urcv6_mapped_c".into());
+            }
+        }
+        for name in &sock_addr_programs {
+            let program: &mut CgroupSockAddr = object
+                .ebpf
+                .program_mut(name)
+                .ok_or_else(|| format!("cgroup BPF program {name} missing from object"))?
+                .try_into()
+                .map_err(|e| explain_bpf_error(&format!("cgroup BPF program {name}"), &e))?;
+            program
+                .load()
+                .map_err(|e| explain_bpf_error(&format!("load cgroup BPF program {name}"), &e))?;
+            program
+                .attach(cgroup_dir.as_fd(), CgroupAttachMode::AllowMultiple)
+                .map_err(|e| {
+                    explain_bpf_error(
+                        &format!("attach cgroup BPF program {name} to {cgroup_path}"),
+                        &e,
+                    )
+                })?;
+        }
+        if params.enable_udp {
+            // Best effort: sock_release only speeds UDP state cleanup
+            // (the LRU maps bound it otherwise). Some Android kernels
+            // reject this attach type while accepting the rest.
+            match attach_sock_release(&mut object, &cgroup_dir) {
+                Ok(()) => info!("ebpf local: sock_release cleanup hook attached"),
+                Err(e) => warn!(
+                    "ebpf local: sock_release hook unavailable ({e}); \
+                     UDP redirect state will age out through the LRU maps"
+                ),
+            }
+        }
+        info!(
+            "ebpf local: cgroup programs attached to {cgroup_path} \
+             (tcp={} udp={} ipv6={ipv6} listener_port={})",
+            params.enable_tcp, params.enable_udp, params.listener_port
+        );
+        Ok(Self {
+            object,
+            _cgroup_dir: cgroup_dir,
+        })
+    }
+
+    /// Original destination for an accepted TCP connection; the entry
+    /// is consumed (upstream `TakeOriginal`).
+    pub(crate) fn take_tcp_original(&self, token: SocketAddr) -> Option<SocketAddr> {
+        let key = ListenerKey::new(PROTO_TCP, token).to_bytes();
+        let map = self.object.map("cgroup_tcp_redirect");
+        let value = map.lookup(&key, 40).ok()??;
+        let _ = map.delete(&key);
+        OriginalDst::from_bytes(&value)?.destination()
+    }
+
+    /// Original destination for a UDP datagram. Entries stay (the
+    /// recvmsg hook and later datagrams of the socket need them);
+    /// recovery tables cover the just-released-socket race.
+    pub(crate) fn udp_original(&self, token: SocketAddr) -> Option<SocketAddr> {
+        let key = ListenerKey::new(PROTO_UDP, token).to_bytes();
+        for name in ["cgroup_udp_redirect", "cgroup_udp_recovery"] {
+            if let Ok(Some(value)) = self.object.map(name).lookup(&key, 40) {
+                if let Some(dst) = OriginalDst::from_bytes(&value).and_then(|v| v.destination()) {
+                    return Some(dst);
+                }
+            }
+        }
+        None
+    }
+
+    /// Register a socket as self-bypassed so its own traffic is never
+    /// re-captured. Used for the internal listeners and DNS relay
+    /// sockets. Outbound proxy dials are *not* covered — meow has no
+    /// global dialer socket hook to register them through (see
+    /// `mod.rs`); that gap is the operator's to close with
+    /// exclude-uid / bypass rules until a hook exists.
+    pub(crate) fn register_self_bypass(&self, fd: BorrowedFd<'_>) {
+        match socket_cookie(fd) {
+            Ok(cookie) if cookie != 0 => {
+                let map = self.object.map("cgroup_socket_bypass");
+                if let Err(e) = map.update(
+                    &cookie.to_ne_bytes(),
+                    &SOCKET_METADATA_SELF_BYPASS.to_ne_bytes(),
+                ) {
+                    warn!("ebpf local: register self-bypass socket cookie: {e}");
+                }
+            }
+            Ok(_) => warn!("ebpf local: internal socket has no cookie; self-bypass skipped"),
+            Err(e) => warn!("ebpf local: SO_COOKIE on internal socket: {e}"),
+        }
+    }
+}
+
+fn attach_sock_release(object: &mut LoadedObject, cgroup_dir: &File) -> Result<(), String> {
+    let program: &mut CgroupSock = object
+        .ebpf
+        .program_mut("sb_ebpf_rel_cookie")
+        .ok_or("cgroup BPF program sb_ebpf_rel_cookie missing from object")?
+        .try_into()
+        .map_err(|e| explain_bpf_error("cgroup BPF program sb_ebpf_rel_cookie", &e))?;
+    program.load().map_err(|e| e.to_string())?;
+    program
+        .attach(cgroup_dir.as_fd(), CgroupAttachMode::AllowMultiple)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) struct SharedParams<'a> {
+    pub config: &'a EbpfSharedConfig,
+    pub enable_tcp: bool,
+    pub enable_udp: bool,
+    pub udp_timeout: u64,
+    pub tc_priority: u16,
+    pub listener_port: u16,
+    pub token_v4: Ipv4Net,
+    pub token_v6: Option<Ipv6Net>,
+    pub bypass_prefixes: &'a [IpNet],
+    pub fakeip_v4: Option<Ipv4Net>,
+    pub fakeip_v6: Option<Ipv6Net>,
+    pub host_addrs: &'a [IpAddr],
+}
+
+pub(crate) struct SharedBackend {
+    object: LoadedObject,
+    pub(crate) interfaces: Vec<String>,
+    /// `route_localnet` values to restore on drop (interface, previous).
+    route_localnet_restore: Vec<(String, String)>,
+}
+
+impl SharedBackend {
+    pub(crate) fn start(params: &SharedParams<'_>) -> Result<Self, String> {
+        let config = params.config;
+        let specs = objects::shared_map_specs(
+            config.state_capacity,
+            config.include_mac_address.len(),
+            config.exclude_mac_address.len(),
+        );
+        let mut object = load_object(objects::SHARED_OBJECT, &specs, "shared-network")?;
+
+        let (bypass4, bypass6) = put_prefix_pair(
+            &object,
+            "shared_bypass_ipv4",
+            "shared_bypass_ipv6",
+            params.bypass_prefixes,
+            objects::MAX_BYPASS_CIDR_ENTRIES,
+            "shared bypass CIDR policy",
+        )?;
+        put_prefix_pair(
+            &object,
+            "shared_shared_force_ipv4",
+            "shared_shared_force_ipv6",
+            &config.bypass_exclude,
+            objects::MAX_BYPASS_EXCLUDE_ENTRIES,
+            "shared bypass-exclude",
+        )?;
+        let (host4, host6) = split_host(params.host_addrs);
+        put_lpm4(&object.map("shared_host_ipv4"), &host4)?;
+        put_lpm6(&object.map("shared_host_ipv6"), &host6)?;
+        let (include4, include6) = put_prefix_pair(
+            &object,
+            "shared_include_source_ipv4",
+            "shared_include_source_ipv6",
+            &config.include_source_cidr,
+            objects::MAX_SOURCE_CIDR_ENTRIES,
+            "shared include-source-cidr",
+        )?;
+        let (exclude4, exclude6) = put_prefix_pair(
+            &object,
+            "shared_exclude_source_ipv4",
+            "shared_exclude_source_ipv6",
+            &config.exclude_source_cidr,
+            objects::MAX_SOURCE_CIDR_ENTRIES,
+            "shared exclude-source-cidr",
+        )?;
+        for mac in &config.include_mac_address {
+            object
+                .map("shared_include_source_mac")
+                .put(&mac_key(*mac), &[1])?;
+        }
+        for mac in &config.exclude_mac_address {
+            object
+                .map("shared_exclude_source_mac")
+                .put(&mac_key(*mac), &[1])?;
+        }
+        let bypass_port = put_ports(
+            &object,
+            "shared_bypass_port",
+            &config.bypass_port,
+            params.enable_tcp,
+            params.enable_udp,
+        )?;
+
+        let ipv6 = params.token_v6.is_some();
+        let mut flags = SH_FLAG_IPV4;
+        if ipv6 {
+            flags |= SH_FLAG_IPV6;
+        }
+        if params.enable_tcp {
+            flags |= SH_FLAG_TCP;
+        }
+        if params.enable_udp {
+            flags |= SH_FLAG_UDP;
+        }
+        if !host4.is_empty() {
+            flags |= SH_FLAG_HOST_IPV4;
+        }
+        if ipv6 && !host6.is_empty() {
+            flags |= SH_FLAG_HOST_IPV6;
+        }
+        if bypass4 > 0 {
+            flags |= SH_FLAG_BYPASS_IPV4;
+        }
+        if bypass6 > 0 && ipv6 {
+            flags |= SH_FLAG_BYPASS_IPV6;
+        }
+        if include4 + include6 > 0 {
+            flags |= SH_FLAG_INCLUDE_SOURCE;
+        }
+        if exclude4 + exclude6 > 0 {
+            flags |= SH_FLAG_EXCLUDE_SOURCE;
+        }
+        if !config.include_mac_address.is_empty() {
+            flags |= SH_FLAG_INCLUDE_SOURCE_MAC;
+        }
+        if !config.exclude_mac_address.is_empty() {
+            flags |= SH_FLAG_EXCLUDE_SOURCE_MAC;
+        }
+        if config.bypass_private_address {
+            flags |= SH_FLAG_BYPASS_PRIVATE;
+        }
+        // Bypass-flow cache: upstream turns it on whenever a policy
+        // table can produce a bypass decision, so repeat packets skip
+        // the policy walk.
+        if flags
+            & (SH_FLAG_BYPASS_IPV4
+                | SH_FLAG_BYPASS_IPV6
+                | SH_FLAG_INCLUDE_SOURCE
+                | SH_FLAG_EXCLUDE_SOURCE
+                | SH_FLAG_INCLUDE_SOURCE_MAC
+                | SH_FLAG_EXCLUDE_SOURCE_MAC)
+            != 0
+        {
+            flags |= SH_FLAG_BYPASS_FLOW_CACHE;
+        }
+        if bypass_port {
+            flags |= SH_FLAG_BYPASS_PORT;
+        }
+        if params.fakeip_v4.is_some() {
+            flags |= SH_FLAG_FAKEIP_IPV4;
+        }
+        if params.fakeip_v6.is_some() {
+            flags |= SH_FLAG_FAKEIP_IPV6;
+        }
+        let (fakeip4_prefix, fakeip4_mask) = fakeip4_fields(params.fakeip_v4);
+        let (fakeip6_prefix, fakeip6_mask) = fakeip6_fields(params.fakeip_v6);
+        let mut control = SharedControl {
+            enabled: 0,
+            flags,
+            listener_port: params.listener_port,
+            dns_mode: dns_mode_value(config.dns_mode),
+            token_ipv4_prefix: params.token_v4.network().octets(),
+            token_ipv4_prefix_bits: params.token_v4.prefix_len(),
+            fakeip_ipv4_prefix: fakeip4_prefix,
+            fakeip_ipv4_mask: fakeip4_mask,
+            fakeip_ipv6_prefix: fakeip6_prefix,
+            fakeip_ipv6_mask: fakeip6_mask,
+            udp_timeout_seconds: u32::try_from(params.udp_timeout).unwrap_or(u32::MAX),
+            ..SharedControl::default()
+        };
+        if let Some(token_v6) = params.token_v6 {
+            control.token_ipv6_prefix = token_v6.network().octets();
+            control.token_ipv6_prefix_bits = token_v6.prefix_len();
+        }
+        let control_map = object.map("shared_control");
+        control_map.put(&0u32.to_ne_bytes(), &control.to_bytes())?;
+
+        // Decide the interface set before attaching anything:
+        // allow-default-upstream=false skips the default-route
+        // interface so shared interception cannot capture the box's
+        // own upstream traffic.
+        let default_upstreams = default_upstream_interfaces();
+        let mut interfaces = Vec::new();
+        for iface in &config.interface {
+            if interface_index(iface).is_none() {
+                return Err(format!("shared eBPF: interface {iface} does not exist"));
+            }
+            if !config.allow_default_upstream && default_upstreams.contains(iface) {
+                warn!(
+                    "ebpf shared: skipping {iface}: it carries the default route and \
+                     shared.allow-default-upstream is false"
+                );
+                continue;
+            }
+            interfaces.push(iface.clone());
+        }
+        if interfaces.is_empty() {
+            return Err(
+                "shared eBPF: every configured interface was skipped as the default \
+                 upstream (set shared.allow-default-upstream: true to intercept it anyway)"
+                    .into(),
+            );
+        }
+
+        for name in ["singbox_shared_ingress", "singbox_shared_egress"] {
+            let program: &mut SchedClassifier = object
+                .ebpf
+                .program_mut(name)
+                .ok_or_else(|| format!("shared BPF program {name} missing from object"))?
+                .try_into()
+                .map_err(|e| explain_bpf_error(&format!("shared BPF program {name}"), &e))?;
+            program
+                .load()
+                .map_err(|e| explain_bpf_error(&format!("load shared BPF program {name}"), &e))?;
+        }
+        let mut route_localnet_restore = Vec::new();
+        for iface in &interfaces {
+            attach_classifier(
+                &mut object,
+                "singbox_shared_ingress",
+                iface,
+                TcAttachType::Ingress,
+                params.tc_priority,
+            )?;
+            attach_classifier(
+                &mut object,
+                "singbox_shared_egress",
+                iface,
+                TcAttachType::Egress,
+                params.tc_priority,
+            )?;
+            // Replies leave with a 127.0.0.0/8 token source toward LAN
+            // clients; the kernel drops those as martian unless
+            // route_localnet is on for the egress interface.
+            match enable_route_localnet(iface) {
+                Ok(Some(previous)) => route_localnet_restore.push((iface.clone(), previous)),
+                Ok(None) => {}
+                Err(e) => warn!(
+                    "ebpf shared: could not enable route_localnet on {iface}: {e}; \
+                     UDP/TCP replies with token sources may be dropped as martian"
+                ),
+            }
+        }
+
+        control.enabled = 1;
+        control_map.put(&0u32.to_ne_bytes(), &control.to_bytes())?;
+        info!(
+            "ebpf shared: packet-rewrite classifiers attached to {} \
+             (tcp={} udp={} ipv6={ipv6} listener_port={})",
+            interfaces.join(","),
+            params.enable_tcp,
+            params.enable_udp,
+            params.listener_port
+        );
+        Ok(Self {
+            object,
+            interfaces,
+            route_localnet_restore,
+        })
+    }
+
+    /// Original destination + flow identity for a token-addressed
+    /// packet/connection from `client`.
+    pub(crate) fn lookup_original(
+        &self,
+        protocol: u8,
+        client: SocketAddr,
+        token: SocketAddr,
+    ) -> Option<(SocketAddr, SharedListenerKey, SharedOriginalValue)> {
+        let key = SharedListenerKey::new(protocol, client, token)?;
+        let value = self
+            .object
+            .map("shared_flow_by_token")
+            .lookup(&key.to_bytes(), 40)
+            .ok()??;
+        let value = SharedOriginalValue::from_bytes(&value)?;
+        Some((value.destination()?, key, value))
+    }
+
+    pub(crate) fn flow_by_original_map(&self) -> Arc<RawMap> {
+        self.object.map("shared_flow_by_original")
+    }
+
+    pub(crate) fn flow_by_token_map(&self) -> Arc<RawMap> {
+        self.object.map("shared_flow_by_token")
+    }
+
+    /// Delete both halves of a flow (janitor / TCP close release).
+    pub(crate) fn delete_flow(&self, key: &SharedListenerKey, value: &SharedOriginalValue) {
+        let _ = self
+            .object
+            .map("shared_flow_by_token")
+            .delete(&key.to_bytes());
+        let mut original = SharedOriginalKey {
+            ifindex: value.ifindex,
+            family: key.family,
+            protocol: key.protocol,
+            client_port: key.client_port,
+            original_port: value.port,
+            client_addr: key.client_addr,
+            original_addr: value.addr,
+            ..SharedOriginalKey::default()
+        };
+        original.reserved = 0;
+        let _ = self
+            .object
+            .map("shared_flow_by_original")
+            .delete(&original.to_bytes());
+    }
+}
+
+impl Drop for SharedBackend {
+    fn drop(&mut self) {
+        for (iface, previous) in &self.route_localnet_restore {
+            let path = format!("/proc/sys/net/ipv4/conf/{iface}/route_localnet");
+            if let Err(e) = std::fs::write(&path, previous) {
+                warn!("ebpf shared: restore route_localnet on {iface}: {e}");
+            }
+        }
+    }
+}
+
+fn attach_classifier(
+    object: &mut LoadedObject,
+    program_name: &str,
+    iface: &str,
+    attach_type: TcAttachType,
+    priority: u16,
+) -> Result<(), String> {
+    if let Err(e) = tc::qdisc_add_clsact(iface) {
+        // AlreadyAttached is the normal case when another tool (or a
+        // previous listener) owns the clsact qdisc.
+        if !matches!(e, aya::programs::tc::TcError::AlreadyAttached) {
+            return Err(explain_bpf_error(
+                &format!("add clsact qdisc on {iface}"),
+                &e,
+            ));
+        }
+    }
+    let program: &mut SchedClassifier = object
+        .ebpf
+        .program_mut(program_name)
+        .ok_or_else(|| format!("BPF program {program_name} missing from object"))?
+        .try_into()
+        .map_err(|e| explain_bpf_error(&format!("BPF program {program_name}"), &e))?;
+    // Legacy clsact attach (not TCX) so tc-priority ordering against
+    // other clsact filters is honoured on every kernel.
+    program
+        .attach_with_options(
+            iface,
+            attach_type,
+            TcAttachOptions::Netlink(NlOptions {
+                priority,
+                ..NlOptions::default()
+            }),
+        )
+        .map_err(|e| {
+            explain_bpf_error(
+                &format!("attach {program_name} to {iface} ({attach_type:?})"),
+                &e,
+            )
+        })?;
+    Ok(())
+}
+
+pub(crate) fn interface_index(name: &str) -> Option<u32> {
+    let cname = CString::new(name).ok()?;
+    // SAFETY: cname is a valid NUL-terminated string.
+    let index = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+    (index != 0).then_some(index)
+}
+
+/// Interfaces carrying a default route, from /proc (simplified
+/// upstream equivalent: it watches netlink; we snapshot at start, so a
+/// later default-route change is not re-evaluated).
+fn default_upstream_interfaces() -> Vec<String> {
+    let mut ifaces = Vec::new();
+    if let Ok(route) = std::fs::read_to_string("/proc/net/route") {
+        for line in route.lines().skip(1) {
+            let mut fields = line.split_whitespace();
+            let (Some(iface), Some(dest)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if dest == "00000000" && !ifaces.iter().any(|i| i == iface) {
+                ifaces.push(iface.to_string());
+            }
+        }
+    }
+    if let Ok(route) = std::fs::read_to_string("/proc/net/ipv6_route") {
+        for line in route.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            // dest(32 hex) plen src plen nexthop metric refcnt use flags iface
+            if fields.len() >= 10
+                && fields[0].chars().all(|c| c == '0')
+                && fields[1] == "00"
+                && !ifaces.iter().any(|i| i == fields[9])
+            {
+                ifaces.push(fields[9].to_string());
+            }
+        }
+    }
+    ifaces
+}
+
+/// Set `route_localnet=1`; returns the previous value when it changed
+/// (so drop can restore), `None` when it was already on.
+fn enable_route_localnet(iface: &str) -> io::Result<Option<String>> {
+    let path = format!("/proc/sys/net/ipv4/conf/{iface}/route_localnet");
+    let previous = std::fs::read_to_string(&path)?;
+    if previous.trim() == "1" {
+        return Ok(None);
+    }
+    std::fs::write(&path, "1")?;
+    Ok(Some(previous.trim().to_string()))
+}
+
+/// FakeIP ICMP echo-reply classifier attached on the shared
+/// interfaces' ingress (upstream `fakeip_icmp` shared variant).
+pub(crate) struct FakeipIcmpBackend {
+    _object: LoadedObject,
+}
+
+impl FakeipIcmpBackend {
+    pub(crate) fn start_shared(
+        interfaces: &[String],
+        tc_priority: u16,
+        ipv6: bool,
+        fakeip_v4: Option<Ipv4Net>,
+        fakeip_v6: Option<Ipv6Net>,
+    ) -> Result<Self, String> {
+        let specs = objects::fakeip_icmp_map_specs();
+        let mut object = load_object(objects::FAKEIP_ICMP_OBJECT, &specs, "fakeip-icmp")?;
+        let mut flags = ICMP_FLAG_ENABLED | ICMP_FLAG_IPV4;
+        if ipv6 {
+            flags |= ICMP_FLAG_SHARED_IPV6;
+        }
+        if fakeip_v4.is_some() {
+            flags |= ICMP_FLAG_FAKEIP_IPV4;
+        }
+        if fakeip_v6.is_some() {
+            flags |= ICMP_FLAG_FAKEIP_IPV6;
+        }
+        let (fakeip4_prefix, fakeip4_mask) = fakeip4_fields(fakeip_v4);
+        let (fakeip6_prefix, fakeip6_mask) = fakeip6_fields(fakeip_v6);
+        let control = FakeipIcmpControl {
+            flags,
+            fakeip_ipv4_prefix: fakeip4_prefix,
+            fakeip_ipv4_mask: fakeip4_mask,
+            fakeip_ipv6_prefix: fakeip6_prefix,
+            fakeip_ipv6_mask: fakeip6_mask,
+        };
+        object
+            .map("fakeip_icmp_control")
+            .put(&0u32.to_ne_bytes(), &control.to_bytes())?;
+        for name in [
+            "singbox_fakeip_icmp_shared_reply_ethernet",
+            "singbox_fakeip_icmp_shared_reply_raw_ip",
+        ] {
+            let program: &mut SchedClassifier = object
+                .ebpf
+                .program_mut(name)
+                .ok_or_else(|| format!("fakeip-icmp BPF program {name} missing"))?
+                .try_into()
+                .map_err(|e| explain_bpf_error(&format!("fakeip-icmp program {name}"), &e))?;
+            program
+                .load()
+                .map_err(|e| explain_bpf_error(&format!("load fakeip-icmp program {name}"), &e))?;
+        }
+        for iface in interfaces {
+            // Ethernet-framed interfaces get the ethernet variant;
+            // raw-IP devices (tun-style, ARPHRD_NONE/LOOPBACK) the
+            // raw variant. /sys/class/net/<iface>/type is ARPHRD.
+            let arphrd = std::fs::read_to_string(format!("/sys/class/net/{iface}/type"))
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            let program = if arphrd == Some(1) {
+                "singbox_fakeip_icmp_shared_reply_ethernet"
+            } else {
+                "singbox_fakeip_icmp_shared_reply_raw_ip"
+            };
+            attach_classifier(
+                &mut object,
+                program,
+                iface,
+                TcAttachType::Ingress,
+                tc_priority,
+            )?;
+        }
+        info!(
+            "ebpf shared: fakeip-icmp echo reply attached to {}",
+            interfaces.join(",")
+        );
+        Ok(Self { _object: object })
+    }
+}
+
+/// Local-table routes for the token prefixes on `lo`, removed on drop
+/// when this instance added them. Simplified upstream equivalent: no
+/// per-interface route reconciliation (sockets bound to a device with
+/// SO_BINDTODEVICE may not reach the token prefix — documented), no
+/// foreign-route adoption.
+pub(crate) struct LocalRoutes {
+    added: Vec<IpNet>,
+}
+
+impl LocalRoutes {
+    pub(crate) fn install(prefixes: &[IpNet]) -> Self {
+        let mut added = Vec::new();
+        for prefix in prefixes {
+            match route_request(*prefix, true) {
+                Ok(()) => added.push(*prefix),
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                    info!("ebpf: local route for token prefix {prefix} already present");
+                }
+                Err(e) => warn!(
+                    "ebpf: could not install local route for token prefix {prefix}: {e}; \
+                     redirected traffic may not reach the internal listener \
+                     (needs CAP_NET_ADMIN)"
+                ),
+            }
+        }
+        Self { added }
+    }
+}
+
+impl Drop for LocalRoutes {
+    fn drop(&mut self) {
+        for prefix in &self.added {
+            if let Err(e) = route_request(*prefix, false) {
+                warn!("ebpf: remove local route for token prefix {prefix}: {e}");
+            }
+        }
+    }
+}
+
+fn route_request(prefix: IpNet, add: bool) -> io::Result<()> {
+    use netlink_packet_core::{
+        NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL,
+        NLM_F_REQUEST,
+    };
+    use netlink_packet_route::route::{
+        RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
+    };
+    use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
+    use netlink_sys::{protocols::NETLINK_ROUTE, Socket, SocketAddr as NlSocketAddr};
+
+    let lo = interface_index("lo").ok_or_else(|| io::Error::other("no lo interface"))?;
+    let mut message = RouteMessage::default();
+    message.header.address_family = match prefix {
+        IpNet::V4(_) => AddressFamily::Inet,
+        IpNet::V6(_) => AddressFamily::Inet6,
+    };
+    message.header.destination_prefix_length = prefix.prefix_len();
+    message.header.table = 255; // RT_TABLE_LOCAL
+    message.header.protocol = RouteProtocol::Other(83);
+    message.header.scope = RouteScope::Host;
+    message.header.kind = RouteType::Local;
+    message
+        .attributes
+        .push(RouteAttribute::Destination(RouteAddress::from(
+            prefix.network(),
+        )));
+    message.attributes.push(RouteAttribute::Oif(lo));
+
+    let mut socket = Socket::new(NETLINK_ROUTE)?;
+    socket.bind_auto()?;
+    socket.connect(&NlSocketAddr::new(0, 0))?;
+    let payload = if add {
+        RouteNetlinkMessage::NewRoute(message)
+    } else {
+        RouteNetlinkMessage::DelRoute(message)
+    };
+    let mut header = NetlinkHeader::default();
+    header.flags = NLM_F_REQUEST | NLM_F_ACK | if add { NLM_F_CREATE | NLM_F_EXCL } else { 0 };
+    header.sequence_number = 1;
+    let mut packet = NetlinkMessage::new(header, NetlinkPayload::from(payload));
+    packet.finalize();
+    let mut buf = vec![0; packet.header.length as usize];
+    packet.serialize(&mut buf);
+    socket.send(&buf, 0)?;
+    let mut reply = vec![0u8; 4096];
+    loop {
+        let len = socket.recv(&mut &mut reply[..], 0)?;
+        let mut offset = 0;
+        while offset < len {
+            let msg = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&reply[offset..len])
+                .map_err(|e| io::Error::other(format!("netlink: {e}")))?;
+            let msg_len = msg.header.length as usize;
+            if msg_len == 0 {
+                break;
+            }
+            offset += (msg_len + 3) & !3;
+            if let NetlinkPayload::Error(e) = msg.payload {
+                return match e.code {
+                    None => Ok(()),
+                    Some(_) => Err(e.to_io()),
+                };
+            }
+        }
+    }
+}

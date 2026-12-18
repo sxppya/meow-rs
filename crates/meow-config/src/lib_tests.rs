@@ -3337,6 +3337,60 @@ rule-providers:
     }
 
     #[test]
+    fn parse_raw_yaml_anchor_holder_keys_and_lgbm() {
+        let yaml = "P: &P\n  type: http\n  interval: 86400\nSM: &SM {type: url-test, interval: 300}\nplain-typo-key: 1\nnote: a & b\nfind-process-mode: false\nlgbm-auto-update: true\nlgbm-update-interval: 72\nlgbm-url: https://example.invalid/model.bin\nrules:\n  - MATCH,DIRECT\n";
+        let raw = super::parse_raw_yaml(yaml).expect("config parses");
+        assert_eq!(raw.anchor_keys, vec!["P".to_string(), "SM".to_string()]);
+        assert!(raw.extra.contains_key("plain-typo-key"));
+        assert_eq!(
+            raw.find_process_mode,
+            Some(meow_common::ProcessLookupMode::Off)
+        );
+        assert_eq!(raw.lgbm_auto_update, Some(true));
+        assert_eq!(raw.lgbm_update_interval, Some(72));
+        assert_eq!(
+            raw.lgbm_url.as_deref(),
+            Some("https://example.invalid/model.bin")
+        );
+        // lgbm-* are modelled fields, not unknown keys.
+        assert!(!raw.extra.keys().any(|k| k.starts_with("lgbm-")));
+    }
+
+    #[test]
+    fn parse_raw_yaml_find_process_mode_true_is_always() {
+        let raw = super::parse_raw_yaml("find-process-mode: true\n").unwrap();
+        assert_eq!(
+            raw.find_process_mode,
+            Some(meow_common::ProcessLookupMode::Always)
+        );
+        let raw = super::parse_raw_yaml("find-process-mode: strict\n").unwrap();
+        assert_eq!(
+            raw.find_process_mode,
+            Some(meow_common::ProcessLookupMode::Strict)
+        );
+    }
+
+    #[test]
+    fn named_reject_and_reject_drop_nodes_parse() {
+        for (ty, name, want) in [
+            ("reject", "⛔️ 无网", meow_common::AdapterType::Reject),
+            (
+                "reject-drop",
+                "drop-node",
+                meow_common::AdapterType::RejectDrop,
+            ),
+        ] {
+            let mut config = HashMap::new();
+            config.insert("name".to_string(), serde_json::Value::String(name.into()));
+            config.insert("type".to_string(), serde_json::Value::String(ty.into()));
+            let proxy = proxy_parser::parse_proxy(&config, true)
+                .unwrap_or_else(|e| panic!("{ty} node must parse: {e}"));
+            assert_eq!(proxy.name(), name);
+            assert_eq!(proxy.adapter_type(), want);
+        }
+    }
+
+    #[test]
     fn provider_cache_dir_prefers_home_override() {
         let home = PathBuf::from("/tmp/meow-home");
         let got = super::resource_cache_dir_for_config_path_with_home(

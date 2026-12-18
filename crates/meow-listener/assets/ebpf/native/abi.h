@@ -1,0 +1,188 @@
+// Copyright 2026, sing-box contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#ifndef SING_BOX_EBPF_ABI_H
+#define SING_BOX_EBPF_ABI_H
+
+#include <linux/types.h>
+
+#define SB_EBPF_ORIGINAL_DST_FLAG_CONNECTED_UDP 1U
+
+#define SB_EBPF_PROTO_TCP 6U
+#define SB_EBPF_PROTO_UDP 17U
+#define SB_EBPF_UDP_FLOW_ACTION_PROXY 1U
+#define SB_EBPF_UDP_FLOW_ACTION_BYPASS 2U
+
+#define SB_EBPF_SOCKET_METADATA_SELF_BYPASS (1U << 0U)
+#define SB_EBPF_SOCKET_METADATA_POLICY_BYPASS (1U << 1U)
+#define SB_EBPF_SOCKET_METADATA_POLICY_INTERCEPT (1U << 2U)
+
+#define SB_EBPF_DNS_MODE_HIJACK 0U
+#define SB_EBPF_DNS_MODE_RESPECT_POLICY 1U
+#define SB_EBPF_DNS_MODE_OFF 2U
+
+#define SB_EBPF_CGROUP_FLAG_TCP (1U << 0U)
+#define SB_EBPF_CGROUP_FLAG_UDP (1U << 1U)
+#define SB_EBPF_CGROUP_FLAG_IPV4 (1U << 2U)
+#define SB_EBPF_CGROUP_FLAG_IPV6 (1U << 3U)
+#define SB_EBPF_CGROUP_FLAG_UID_POLICY (1U << 5U)
+#define SB_EBPF_CGROUP_FLAG_UID_DEFAULT_BYPASS (1U << 6U)
+#define SB_EBPF_CGROUP_FLAG_BYPASS_IPV4 (1U << 7U)
+#define SB_EBPF_CGROUP_FLAG_BYPASS_IPV6 (1U << 8U)
+#define SB_EBPF_CGROUP_FLAG_UDP_FLOW (1U << 10U)
+#define SB_EBPF_CGROUP_FLAG_BYPASS_PRIVATE_ADDRESS (1U << 11U)
+#define SB_EBPF_CGROUP_FLAG_HOST_IPV4 (1U << 13U)
+#define SB_EBPF_CGROUP_FLAG_HOST_IPV6 (1U << 14U)
+#define SB_EBPF_CGROUP_FLAG_FAKEIP_IPV4 (1U << 15U)
+#define SB_EBPF_CGROUP_FLAG_FAKEIP_IPV6 (1U << 16U)
+#define SB_EBPF_CGROUP_FLAG_BYPASS_PORT (1U << 17U)
+struct sb_ebpf_cgroup_control {
+    __u32 flags;
+	__u32 reserved;
+    __u32 udp_timeout_seconds;
+    __u32 redirect_ipv4_prefix;
+    __u32 redirect_ipv4_host_mask;
+    __u16 listener_port;
+    __u16 dns_mode;
+    __u8 redirect_ipv6_prefix[8];
+    __u8 fakeip_ipv4_prefix[4];
+    __u8 fakeip_ipv4_mask[4];
+    __u8 fakeip_ipv6_prefix[16];
+    __u8 fakeip_ipv6_mask[16];
+};
+
+_Static_assert(sizeof(struct sb_ebpf_cgroup_control) == 72U, "unexpected cgroup control ABI");
+
+struct sb_ebpf_listener_key {
+    __u8 family;
+    __u8 protocol;
+    __u16 listener_port;
+    __u8 token_addr[16];
+};
+
+// Immutable recovery identity: delayed expiry cannot delete a reused token.
+struct sb_ebpf_udp_recovery_key {
+    __u64 socket_cookie;
+    __u64 released_at_ns;
+};
+_Static_assert(sizeof(struct sb_ebpf_udp_recovery_key) == 16U, "UDP recovery key ABI");
+
+struct sb_ebpf_original_dst {
+    __u8 family;
+    __u8 protocol;
+    __u16 port;
+    __u8 addr[16];
+    __u8 flags;
+    __u8 reserved[3];
+    __u64 socket_cookie;
+    __u64 created_at_ns;
+};
+
+struct sb_ebpf_udp_peer_key {
+    __u64 cookie;
+};
+
+struct sb_ebpf_udp_peer_value {
+    __u8 family;
+    __u8 protocol;
+    __u16 port;
+    __u8 addr[16];
+};
+
+struct sb_ebpf_udp_flow_key {
+    __u64 cookie;
+    __u8 family;
+    __u8 protocol;
+    __u16 port;
+    __u8 addr[16];
+    __u8 reserved[4];
+};
+
+struct sb_ebpf_udp_flow_value {
+    __u8 action;
+    __u8 reserved[3];
+    __u32 last_seen_seconds;
+    struct sb_ebpf_listener_key listener;
+    __u8 reserved2[4];
+};
+
+_Static_assert(sizeof(struct sb_ebpf_listener_key) == 20U, "unexpected redirect key ABI");
+_Static_assert(sizeof(struct sb_ebpf_original_dst) == 40U, "unexpected original destination ABI");
+_Static_assert(__builtin_offsetof(struct sb_ebpf_original_dst, socket_cookie) == 24U, "unexpected socket cookie ABI");
+_Static_assert(__builtin_offsetof(struct sb_ebpf_original_dst, created_at_ns) == 32U, "unexpected creation time ABI");
+_Static_assert(sizeof(struct sb_ebpf_udp_peer_key) == 8U, "unexpected UDP peer key ABI");
+_Static_assert(sizeof(struct sb_ebpf_udp_peer_value) == 20U, "unexpected UDP peer value ABI");
+_Static_assert(sizeof(struct sb_ebpf_udp_flow_key) == 32U, "unexpected UDP flow key ABI");
+_Static_assert(sizeof(struct sb_ebpf_udp_flow_value) == 32U, "unexpected UDP flow value ABI");
+
+// Per-packet TC datapath degradation counters, indexed by the SB_TC_STAT_*
+// keys below and held in tc.bpf.c's tc_stats PERCPU_ARRAY. They are declared
+// here, next to the rest of the userspace-visible ABI, because the keys are a
+// contract with Go: common/ebpf/tc_stats.go mirrors them and there is no
+// generated binding on either side to keep the two honest.
+//
+// Every path these keys mark gives up on a packet without this data plane
+// having handled it -- it is either dropped or passed through unproxied -- and
+// none of them logs anything by itself. That is the whole reason they exist:
+// from outside, a datapath with any of these advancing looks exactly like a
+// healthy one. The comment on each key says what a non-zero value means for
+// the operator, not which line incremented it.
+
+// A flow this data plane had already selected for interception was dropped
+// because no transparent listener socket could be found for it. Non-zero means
+// clients are being blackholed rather than proxied: the listener is gone, it is
+// bound to a port other than the one the control map advertises, or (TCP) the
+// listener SOCKMAP was never populated.
+#define SB_TC_STAT_LISTENER_SOCKET_MISSING 0U
+// The kernel refused sk_assign for a listener socket that was found, and the
+// packet was dropped. Non-zero means steering to the listener is failing below
+// this program -- an unusable socket state, or a kernel that will not assign
+// this socket -- so selected flows stall instead of being proxied.
+#define SB_TC_STAT_SK_ASSIGN_FAILED 1U
+// The assignment table refused to store a selected flow's entry, and the packet
+// was dropped. Non-zero means the datapath cannot remember which socket a flow
+// belongs to, so that flow's reply path and per-flow state are lost.
+#define SB_TC_STAT_ASSIGNMENT_UPDATE_FAILED 2U
+// A locally-originated packet could not be given the delivery Ethernet header,
+// so it was never redirected to the delivery interface. Non-zero means local
+// traffic is escaping this data plane unproxied, or being dropped half-rewritten
+// -- a leak rather than a stall, and the one counter here that a firewall or a
+// capture would not explain.
+#define SB_TC_STAT_DELIVERY_REWRITE_FAILED 3U
+#define SB_TC_STAT_RETURN_UPDATE_FAILED 4U
+#define SB_TC_STAT_RETURN_CONFLICT 5U
+#define SB_TC_STAT_RETURN_LOOKUP_FAILED 6U
+#define SB_TC_STAT_COUNT 7U
+
+// The keys index a fixed-size array map, so a reorder would silently re-label a
+// counter on the Go side rather than fail to build. Pin each key's value, not
+// just the count: pinning the count alone lets two keys swap places and still
+// build, which is exactly the mistake that would be invisible afterwards.
+_Static_assert(SB_TC_STAT_LISTENER_SOCKET_MISSING == 0U, "TC stat ABI reordered");
+_Static_assert(SB_TC_STAT_SK_ASSIGN_FAILED == 1U, "TC stat ABI reordered");
+_Static_assert(SB_TC_STAT_ASSIGNMENT_UPDATE_FAILED == 2U, "TC stat ABI reordered");
+_Static_assert(SB_TC_STAT_DELIVERY_REWRITE_FAILED == 3U, "TC stat ABI reordered");
+_Static_assert(SB_TC_STAT_COUNT == 7U, "unexpected TC datapath stat ABI");
+
+struct sb_ebpf_uid_lpm_key {
+    __u32 prefixlen;
+    __u8 uid[4];
+};
+
+struct sb_ebpf_port_key {
+    __u8 protocol;
+    __u8 reserved;
+    __u16 port;
+};
+
+struct sb_ebpf_ipv4_cidr_lpm_key {
+    __u32 prefixlen;
+    __u8 addr[4];
+};
+
+struct sb_ebpf_ipv6_cidr_lpm_key {
+    __u32 prefixlen;
+    __u8 addr[16];
+};
+
+#endif

@@ -278,7 +278,10 @@ fn try_parse_rule_set(
     providers: &HashMap<String, Arc<dyn RuleSet>>,
 ) -> Option<Result<Box<dyn Rule>, String>> {
     let parts: Vec<&str> = line.splitn(4, ',').map(str::trim).collect();
-    if parts.first().copied() != Some("RULE-SET") {
+    if !parts
+        .first()
+        .is_some_and(|t| t.eq_ignore_ascii_case("RULE-SET"))
+    {
         return None;
     }
     if parts.len() < 3 {

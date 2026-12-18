@@ -61,8 +61,8 @@ routing untouched.
 | `GET /` | Partial | Keeps the meow-rs identity response `{"hello":"meow"}` by project decision. |
 | `GET /version` | Compatible | Returns the meow-rs version with `meta: true`. |
 | `GET /proxies[/{name}]` | Compatible | Includes group `all`, `now`, `fixed`, test URL, health, history, and UDP fields. Every proxy carries `provider-name` (`""` outside a provider); every group carries `hidden` and `icon`. The listing holds route-table entries only, as in mihomo; provider nodes are listed under `/providers/proxies`. |
-| `PUT /proxies/{name}` | Compatible | Supports Selector, URLTest, and Fallback groups. |
-| `DELETE /proxies/{name}` | Compatible | Unfixes URLTest/Fallback; Selector and leaf adapters return 400. |
+| `PUT /proxies/{name}` | Compatible | Supports Selector, URLTest, Fallback, and Smart groups. |
+| `DELETE /proxies/{name}` | Compatible | Unfixes URLTest/Fallback/Smart; Selector and leaf adapters return 400. |
 | `GET /proxies/{name}/delay` | Compatible | Implements mihomo delay/error semantics. |
 | `GET /group[/{name}]` | Compatible | Lists and returns groups only. |
 | `GET /group/{name}/delay` | Compatible | Unfixes automatic groups before the batch probe; maps each member that passed within `timeout` to its delay, leaving out the rest, and is 504 only when none passed. |

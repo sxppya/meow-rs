@@ -94,6 +94,13 @@ pub trait RuleSet: Send + Sync {
     fn matches_domain(&self, _domain: &str) -> bool {
         false
     }
+
+    /// CIDR prefixes of an ipcidr-behavior set, for consumers that need
+    /// the address space itself (the ebpf listener's bypass LPM tries;
+    /// upstream `ToIpCidr().Prefixes()`). Other behaviors return empty.
+    fn ip_prefixes(&self) -> Vec<ipnet::IpNet> {
+        Vec::new()
+    }
 }
 
 /// Build a rule-set of the given behavior from already-parsed entries.
@@ -495,6 +502,10 @@ impl RuleSet for IpCidrRuleSet {
     fn should_resolve_ip(&self) -> bool {
         true
     }
+
+    fn ip_prefixes(&self) -> Vec<ipnet::IpNet> {
+        self.set.prefixes()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -684,6 +695,8 @@ impl<'a> ClassicalRuleSetBuilder<'a> {
         // comma-preserving path below and truncate to `a`.
         let first_field = meow_common::RuleType::from_mihomo_name(first_field)
             .map_or(first_field, |t| t.as_str());
+        let first_field_owned = first_field.to_ascii_uppercase();
+        let first_field: &str = &first_field_owned;
         if first_field == "MATCH" {
             return Err(format!(
                 "'{entry}': MATCH is not allowed in a classical rule-set"

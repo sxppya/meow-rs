@@ -11,6 +11,10 @@ pub enum AdapterType {
     UrlTest,
     LoadBalance,
     Relay,
+    /// `type: smart` group (liuran001/vernesong smart port, GPL-3.0):
+    /// per-target weighted selection from connection history, optional
+    /// LightGBM model prediction. Display matches mihomo's `Smart`.
+    Smart,
     Shadowsocks,
     Socks5,
     Http,
@@ -64,6 +68,7 @@ impl fmt::Display for AdapterType {
             AdapterType::UrlTest => write!(f, "URLTest"),
             AdapterType::LoadBalance => write!(f, "LoadBalance"),
             AdapterType::Relay => write!(f, "Relay"),
+            AdapterType::Smart => write!(f, "Smart"),
             AdapterType::Shadowsocks => write!(f, "Shadowsocks"),
             AdapterType::Socks5 => write!(f, "Socks5"),
             AdapterType::Http => write!(f, "Http"),
@@ -113,6 +118,8 @@ pub enum ConnType {
     /// AnyTLS inbound listener (`type: anytls`): a per-SYN logical flow
     /// demuxed out of an authenticated AnyTLS session.
     Anytls,
+    /// eBPF interception inbound (`type: ebpf`, liuran001 port).
+    Ebpf,
 }
 
 impl fmt::Display for ConnType {
@@ -135,6 +142,7 @@ impl fmt::Display for ConnType {
             ConnType::Inner => write!(f, "Inner"),
             ConnType::WireGuard => write!(f, "WireGuard"),
             ConnType::Anytls => write!(f, "AnyTLS"),
+            ConnType::Ebpf => write!(f, "Ebpf"),
         }
     }
 }

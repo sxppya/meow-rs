@@ -133,6 +133,57 @@ impl IpRangeSet {
     pub fn interval_counts(&self) -> (usize, usize) {
         (self.v4.len(), self.v6.len())
     }
+
+    /// Decompose the coalesced intervals back into a minimal CIDR list
+    /// covering exactly the same addresses. Used by the ebpf listener to
+    /// fill LPM tries from an ipcidr rule-set (upstream
+    /// `ToIpCidr().Prefixes()`).
+    pub fn prefixes(&self) -> Vec<IpNet> {
+        let mut out = Vec::new();
+        for (&start, &end) in self.v4.starts.iter().zip(&self.v4.ends) {
+            for (addr, len) in decompose_range(u128::from(start), u128::from(end), 32) {
+                out.push(IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::from(addr as u32), len).expect("decomposed v4 prefix"),
+                ));
+            }
+        }
+        for (&start, &end) in self.v6.starts.iter().zip(&self.v6.ends) {
+            for (addr, len) in decompose_range(start, end, 128) {
+                out.push(IpNet::V6(
+                    Ipv6Net::new(Ipv6Addr::from(addr), len).expect("decomposed v6 prefix"),
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// Split inclusive `[start, end]` into aligned power-of-two blocks;
+/// yields `(network address, prefix length)` for a `bits`-wide family.
+fn decompose_range(mut start: u128, end: u128, bits: u32) -> Vec<(u128, u8)> {
+    let mut out = Vec::new();
+    while start <= end {
+        // Largest block aligned at `start`…
+        let align = if start == 0 {
+            bits
+        } else {
+            start.trailing_zeros().min(bits)
+        };
+        // …that also fits before `end`.
+        let remaining = end - start;
+        let fit = if remaining == u128::MAX {
+            128
+        } else {
+            127 - (remaining + 1).leading_zeros()
+        };
+        let size_bits = align.min(fit).min(bits);
+        out.push((start, (bits - size_bits) as u8));
+        match start.checked_add(1u128 << size_bits) {
+            Some(next) if size_bits < 128 => start = next,
+            _ => break,
+        }
+    }
+    out
 }
 
 /// Accumulates networks, then coalesces them into an [`IpRangeSet`].

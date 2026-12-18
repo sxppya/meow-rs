@@ -230,6 +230,38 @@ fn parse_proxy_group_inner(
                     .with_display(group_display(config)),
             ))
         }
+        "smart" => {
+            // liuran001/vernesong smart group (GPL-3.0 port): weighted
+            // per-target selection; health sweep runs via
+            // extract_health_check_specs like url-test.
+            let options = meow_proxy::SmartOptions {
+                policy_priority: config.policy_priority.clone().unwrap_or_default(),
+                use_lightgbm: config.use_lightgbm.unwrap_or(false),
+                collect_data: config.collectdata.unwrap_or(false),
+                sample_rate: config.sample_rate.unwrap_or(1.0),
+                prefer_asn: config.prefer_asn.unwrap_or(false),
+                tolerance: config.tolerance.unwrap_or(0),
+                sticky: config.sticky.unwrap_or(false),
+                penalize_unstable: config.penalize_unstable.unwrap_or(false),
+                prefer_udp: config.prefer_udp.unwrap_or(false),
+                prefer_ipv6: config.prefer_ipv6.unwrap_or(false),
+                disable_udp: config.disable_udp.unwrap_or(false),
+            };
+            let stats_path = meow_common::resolved_home_dir().join("smart-stats.json");
+            let group =
+                meow_proxy::SmartGroup::new_with_providers(&config.name, proxies, options, slots)
+                    .with_runtime_options(
+                        config
+                            .url
+                            .clone()
+                            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+                        config.expected_status.clone().unwrap_or_default(),
+                        selector_store.cloned(),
+                    )
+                    .with_display(group_display(config))
+                    .with_stats_path(Some(stats_path));
+            Ok(Arc::new(group))
+        }
         "relay" => {
             // Relay is a fixed static chain — `use:`/`include-all` provider
             // members are dropped here (upstream accepts provider members;

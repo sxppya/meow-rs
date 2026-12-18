@@ -386,6 +386,10 @@ pub struct DnsClient {
     transport: Transport,
     timeout: Duration,
     proxy: Option<DnsProxy>,
+    /// mihomo `disable-qtype-<n>` fragment parameters: never ask this
+    /// upstream for these query types (empty answer instead), and strip
+    /// records of these types from its answers.
+    disable_qtypes: Vec<u16>,
     /// The `(hostname, port)` a proxied exchange must ask the adapter to
     /// dial — set when the upstream's address is a hostname, which is left
     /// to the proxy for *remote* resolution (mihomo `newDNSDialer`
@@ -876,6 +880,7 @@ impl DnsClient {
             transport: Transport::Udp { addr },
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
+            disable_qtypes: Vec::new(),
             proxy_target: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
@@ -902,6 +907,7 @@ impl DnsClient {
             transport: Transport::Tcp { addr },
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
+            disable_qtypes: Vec::new(),
             proxy_target: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
@@ -928,6 +934,7 @@ impl DnsClient {
             transport: Transport::RCode { code },
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
+            disable_qtypes: Vec::new(),
             proxy_target: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
@@ -958,6 +965,7 @@ impl DnsClient {
             },
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
+            disable_qtypes: Vec::new(),
             proxy_target: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
@@ -991,6 +999,7 @@ impl DnsClient {
             },
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
+            disable_qtypes: Vec::new(),
             proxy_target: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
@@ -1089,6 +1098,7 @@ impl DnsClient {
             transport,
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
+            disable_qtypes: Vec::new(),
             proxy_target: None,
             tls_extra_roots: Vec::new(),
             label: None,
@@ -1127,6 +1137,16 @@ impl DnsClient {
     ///   TCP-over-proxy; explicit TCP entries always remain TCP.
     /// - A validated truncated UDP answer retries through the same proxy's
     ///   TCP transport under the original query deadline.
+    /// Attach mihomo `disable-qtype-<n>` filtering to this client.
+    pub fn with_disable_qtypes(mut self, disable_qtypes: Vec<u16>) -> Self {
+        #[cfg(feature = "quic-dns")]
+        if let Some(h1) = self.doh_h1.as_mut() {
+            h1.disable_qtypes = disable_qtypes.clone();
+        }
+        self.disable_qtypes = disable_qtypes;
+        self
+    }
+
     pub fn with_proxy(mut self, proxy: DnsProxy) -> Self {
         #[cfg(feature = "quic-dns")]
         {
@@ -1396,6 +1416,15 @@ impl DnsClient {
 
     async fn query_parsed(&self, query: Query) -> Result<Message, ClientError> {
         let id: u16 = rand::random();
+        // mihomo `disable-qtype-<n>`: a disabled question type is
+        // answered empty locally, never sent upstream.
+        if self.disable_qtypes.contains(&u16::from(query.query_type)) {
+            let mut resp = Message::new(id, MessageType::Response, OpCode::Query);
+            resp.metadata.recursion_desired = true;
+            resp.metadata.recursion_available = true;
+            resp.add_query(query);
+            return Ok(resp);
+        }
         let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
         msg.metadata.recursion_desired = true;
         if let Transport::RCode { code } = &self.transport {
@@ -1409,7 +1438,17 @@ impl DnsClient {
         msg.add_query(query.clone());
         let wire = msg.to_bytes()?;
         let expected = ExpectedResponse { id, query };
-        self.exchange(&wire, &expected).await
+        let mut resp = self.exchange(&wire, &expected).await?;
+        if !self.disable_qtypes.is_empty() {
+            let disabled = &self.disable_qtypes;
+            resp.answers
+                .retain(|r| !disabled.contains(&u16::from(r.record_type())));
+            resp.authorities
+                .retain(|r| !disabled.contains(&u16::from(r.record_type())));
+            resp.additionals
+                .retain(|r| !disabled.contains(&u16::from(r.record_type())));
+        }
+        Ok(resp)
     }
 
     /// Convenience: resolve every enabled address for `name`. A and AAAA are
@@ -3550,6 +3589,21 @@ mod tests {
             ttl,
             RData::CNAME(CNAME(target.parse().unwrap())),
         )
+    }
+
+    #[tokio::test]
+    async fn disable_qtypes_answers_empty_without_upstream() {
+        let client =
+            DnsClient::udp("192.0.2.1:53".parse().unwrap()).with_disable_qtypes(vec![65, 1]);
+        for qtype in [RecordType::HTTPS, RecordType::A] {
+            let resp =
+                tokio::time::timeout(Duration::from_secs(2), client.query("example.com", qtype))
+                    .await
+                    .expect("disabled qtype must not wait on upstream")
+                    .expect("disabled qtype answers locally");
+            assert!(resp.answers.is_empty());
+            assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
+        }
     }
 
     #[cfg(feature = "encrypted")]

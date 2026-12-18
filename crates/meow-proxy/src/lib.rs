@@ -227,6 +227,12 @@ pub use group::load_balance::{LbStrategy, LoadBalanceGroup};
 pub use group::relay::RelayGroup;
 pub use group::selector::SelectorGroup;
 pub use group::selector_store::{SelectionBacking, SelectorStore, SelectorWriter};
+pub use group::smart::{set_asn_lookup, AsnLookup, SmartGroup, SmartOptions};
+pub use group::smart_lightgbm::{
+    global_model as smart_global_model, install_model_bytes as smart_install_model_bytes,
+    load_global_model_from_home as smart_load_model_from_home, model_path as smart_model_path,
+    DEFAULT_MODEL_URL as SMART_DEFAULT_MODEL_URL,
+};
 pub use group::urltest::UrlTestGroup;
 pub use http_adapter::HttpAdapter;
 pub use reject::RejectAdapter;

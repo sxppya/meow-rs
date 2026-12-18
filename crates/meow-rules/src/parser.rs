@@ -182,15 +182,13 @@ fn parse_rule_depth(
         Some(t) => t.as_str(),
         None => rule_type,
     };
-    // Upstream dispatches the type field through `strings.ToUpper`, so
-    // `rematch-name` parses too (issue #974). Folding every token would
-    // widen the grammar past upstream's for types meow has always matched
-    // exactly — keep the fold to the one token upstream guarantees.
-    let rule_type: &str = if rule_type.eq_ignore_ascii_case("REMATCH-NAME") {
-        "REMATCH-NAME"
-    } else {
-        rule_type
-    };
+    // Upstream dispatches the type field through `strings.ToUpper`
+    // (rules/parser.go), so every rule type is case-insensitive in
+    // mihomo configs: `Dst-Port`, `Rule-Set`, `Domain-Suffix`, `Match`
+    // all parse. Fold the type token only — payload and target keep
+    // their case (provider/group names are case-sensitive).
+    let rule_type_owned = rule_type.to_ascii_uppercase();
+    let rule_type: &str = &rule_type_owned;
 
     // MATCH only needs adapter
     if rule_type == "MATCH" {
@@ -1017,6 +1015,8 @@ pub(crate) fn parse_inner_leg(
     // does — otherwise `(Match,X)` parses an always-true inner leg and
     // `(DomainRegex,a,b)` silently truncates its payload.
     let first = meow_common::RuleType::from_mihomo_name(first).map_or(first, |t| t.as_str());
+    let first_owned = first.to_ascii_uppercase();
+    let first: &str = &first_owned;
     if matches!(first, "MATCH" | "SUB-RULE") {
         return Err(format!("{first} is not allowed as an inner rule"));
     }
@@ -1119,6 +1119,38 @@ mod tests {
         assert!(rule.match_metadata(&meta, &noop_helper()));
         let meta2 = make_metadata("google.com", 443);
         assert!(rule.match_metadata(&meta2, &noop_helper()));
+    }
+
+    #[test]
+    fn test_rule_type_case_insensitive() {
+        // mihomo folds the type token with strings.ToUpper; payload and
+        // target keep their case.
+        for line in [
+            "Domain-Suffix,google.com,Proxy",
+            "domain-suffix,google.com,Proxy",
+            "Dst-Port,443,Proxy",
+        ] {
+            let rule = parse_rule(line, &ctx()).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(rule.adapter(), "Proxy", "{line}");
+        }
+        let rule = parse_rule("Match,DIRECT", &ctx()).unwrap();
+        assert!(rule.match_metadata(&make_metadata("x.com", 80), &noop_helper()));
+        // Inside logic groups, mixed-case heads and legs both parse.
+        let rule = parse_rule(
+            "or,((Rule-Set,missing),(Domain-Suffix,example.com)),Proxy",
+            &ctx(),
+        );
+        // RULE-SET with no provider scope fails by name, not by type.
+        assert!(rule.is_err());
+        let rule = parse_rule(
+            "AND,((Domain-Suffix,example.com),(Dst-Port,443)),Proxy",
+            &ctx(),
+        )
+        .unwrap();
+        assert!(rule.match_metadata(&make_metadata("www.example.com", 443), &noop_helper()));
+        assert!(!rule.match_metadata(&make_metadata("www.example.com", 80), &noop_helper()));
+        // MATCH stays excluded as an inner leg in any case.
+        assert!(parse_rule("AND,((Match,DIRECT)),Proxy", &ctx()).is_err());
     }
 
     #[test]

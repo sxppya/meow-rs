@@ -468,6 +468,7 @@ fn known_node_keys(proxy_type: &str) -> Option<&'static [&'static str]> {
         "direct" => DIRECT_NODE_KEYS,
         "rematch" => REMATCH_NODE_KEYS,
         "dns" => DNS_NODE_KEYS,
+        "reject" | "reject-drop" => DNS_NODE_KEYS,
         "trusttunnel" => TRUSTTUNNEL_NODE_KEYS,
         "anytls" => ANYTLS_NODE_KEYS,
         "hysteria2" => HYSTERIA2_NODE_KEYS,
@@ -571,6 +572,9 @@ pub(crate) fn validate_and_warn(raw: &crate::raw::RawConfig) {
             );
         }
     }
+    // YAML anchor-holder keys (`P: &P ...`) are not config sections —
+    // the operator defines them only to alias the value elsewhere.
+    extra_keys.retain(|k| !raw.anchor_keys.contains(k));
     emit_unknown_keys_warn("top-level config", &extra_keys);
 
     // Controller CORS + TLS sections (issue #974): known keys are

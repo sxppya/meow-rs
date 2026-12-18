@@ -8,6 +8,11 @@ pub struct RejectAdapter {
     drop: bool,
     adapter_type: AdapterType,
     health: ProxyHealth,
+    /// Operator-chosen name for a `proxies:` entry of `type: reject` /
+    /// `type: reject-drop` (mihomo compat). `None` for the built-in
+    /// REJECT / REJECT-DROP / PASS / PASS-RULE entries, whose names derive
+    /// from the type tag.
+    name: Option<String>,
 }
 
 impl RejectAdapter {
@@ -20,6 +25,15 @@ impl RejectAdapter {
                 AdapterType::Reject
             },
             health: ProxyHealth::new(),
+            name: None,
+        }
+    }
+
+    /// A named `type: reject` / `type: reject-drop` leaf from `proxies:`.
+    pub fn named(name: &str, drop: bool) -> Self {
+        Self {
+            name: Some(name.to_string()),
+            ..Self::new(drop)
         }
     }
 
@@ -42,6 +56,7 @@ impl RejectAdapter {
             drop: false,
             adapter_type,
             health: ProxyHealth::new(),
+            name: None,
         }
     }
 }
@@ -109,6 +124,9 @@ impl ProxyPacketConn for RejectPacketConn {
 #[async_trait]
 impl ProxyAdapter for RejectAdapter {
     fn name(&self) -> &str {
+        if let Some(name) = &self.name {
+            return name;
+        }
         match self.adapter_type {
             AdapterType::Pass => "PASS",
             AdapterType::PassRule => "PASS-RULE",
@@ -176,6 +194,16 @@ mod tests {
             RejectAdapter::new(true).adapter_type(),
             AdapterType::RejectDrop
         );
+    }
+
+    #[test]
+    fn named_leaf_reports_operator_name() {
+        let a = RejectAdapter::named("no-net", false);
+        assert_eq!(a.name(), "no-net");
+        assert_eq!(a.adapter_type(), AdapterType::Reject);
+        let d = RejectAdapter::named("blackhole", true);
+        assert_eq!(d.name(), "blackhole");
+        assert_eq!(d.adapter_type(), AdapterType::RejectDrop);
     }
 
     #[test]
