@@ -9,11 +9,14 @@
 //! case some platforms report "route exists").
 
 use ipnet::IpNet;
+#[cfg(not(target_os = "android"))]
 use route_manager::{Route, RouteManager};
 use tracing::{debug, warn};
 
 pub(super) struct RouteGuard {
+    #[cfg(not(target_os = "android"))]
     manager: RouteManager,
+    #[cfg(not(target_os = "android"))]
     installed: Vec<Route>,
 }
 
@@ -22,27 +25,41 @@ impl RouteGuard {
     /// Individual failures are logged and skipped so a pre-existing
     /// equivalent route does not abort listener startup.
     pub(super) fn setup(if_index: u32, nets: &[IpNet]) -> std::io::Result<Self> {
-        let mut manager = RouteManager::new()?;
-        let mut installed = Vec::with_capacity(nets.len());
-        for net in nets {
-            let route = Route::new(net.network(), net.prefix_len()).with_if_index(if_index);
-            match manager.add(&route) {
-                Ok(()) => {
-                    debug!("tun auto-route: added {net} via if_index {if_index}");
-                    installed.push(route);
-                }
-                Err(e) => warn!(
-                    "tun auto-route: failed to add {net} via if_index {if_index}: {e} \
-                     (continuing — the device subnet may already cover it)"
-                ),
-            }
+        #[cfg(target_os = "android")]
+        {
+            let _ = (if_index, nets);
+            // route_manager has no Android backend; TUN auto-route is
+            // unsupported there (BoxProxy uses ebpf capture instead).
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "tun auto-route is not supported on Android",
+            ))
         }
-        Ok(Self { manager, installed })
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut manager = RouteManager::new()?;
+            let mut installed = Vec::with_capacity(nets.len());
+            for net in nets {
+                let route = Route::new(net.network(), net.prefix_len()).with_if_index(if_index);
+                match manager.add(&route) {
+                    Ok(()) => {
+                        debug!("tun auto-route: added {net} via if_index {if_index}");
+                        installed.push(route);
+                    }
+                    Err(e) => warn!(
+                        "tun auto-route: failed to add {net} via if_index {if_index}: {e} \
+                         (continuing \u{2014} the device subnet may already cover it)"
+                    ),
+                }
+            }
+            Ok(Self { manager, installed })
+        }
     }
 }
 
 impl Drop for RouteGuard {
     fn drop(&mut self) {
+        #[cfg(not(target_os = "android"))]
         for route in &self.installed {
             if let Err(e) = self.manager.delete(route) {
                 warn!("tun auto-route: failed to remove {route}: {e}");

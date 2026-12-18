@@ -201,9 +201,9 @@ tempfile = { workspace = true }
 
 # listener-tun: the Wintun adapter's addresses are assigned through IP
 # Helper (`tun/windows_device.rs`) so they come up Preferred, not tentative.
-# route_manager has no Android/Linux backend (only macOS/Windows route
-# control is used); keep it off other targets so Android builds compile.
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# route_manager has no Android backend; keep it off Android so those
+# builds compile (tun/route.rs stubs RouteGuard there).
+[target.'cfg(not(target_os = "android"))'.dependencies]
 route_manager = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
