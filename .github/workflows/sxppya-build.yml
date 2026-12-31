@@ -1,0 +1,79 @@
+name: sxppya-build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "openwrt/**"
+      - "crates/**"
+      - ".github/workflows/sxppya-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (pinned toolchain)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.92.0
+          targets: aarch64-unknown-linux-musl
+
+      - name: Install zig + cargo-zigbuild
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          mkdir -p "$HOME/zig" && tar -xJf /tmp/zig.tar.xz -C "$HOME/zig" --strip-components=1
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+          pipx install cargo-zigbuild==0.23.2 || pip install --user cargo-zigbuild==0.23.2
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: sxppya-openwrt-${{ hashFiles('Cargo.lock') }}
+          restore-keys: sxppya-openwrt-
+
+      - name: Build meow core (OpenWrt flavour, aarch64 musl)
+        run: |
+          set -euo pipefail
+          cargo zigbuild --release --target aarch64-unknown-linux-musl \
+            -p meow-app --no-default-features --features full
+          mkdir -p target/openwrt/aarch64-unknown-linux-musl/release
+          cp target/aarch64-unknown-linux-musl/release/meow \
+             target/openwrt/aarch64-unknown-linux-musl/release/meow
+
+      - name: Package apks
+        run: |
+          set -euo pipefail
+          bash openwrt/install-apk-tools.sh "$HOME/.cache/apk-tools"
+          mkdir -p dist
+          sudo APK="$HOME/.cache/apk-tools/apk" bash openwrt/build-apk.sh meow \
+            --binary target/openwrt/aarch64-unknown-linux-musl/release/meow \
+            --out dist
+          sudo APK="$HOME/.cache/apk-tools/apk" bash openwrt/build-apk.sh luci \
+            --out dist
+          ls -la dist
+          cd dist && sha256sum *.apk | tee SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meow-openwrt-apk
+          path: dist/*
+
+      - name: Publish to rolling prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: sxppya-latest
+          name: sxppya latest build
+          prerelease: true
+          files: dist/*
