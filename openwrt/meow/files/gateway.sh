@@ -123,6 +123,13 @@ gen_rules() {
 			type ipv6_addr; flags interval; auto-merge
 			elements = { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8$extra6 }
 		}
+		# Destinations meow's dns.nftset verdict routed through the core
+		# (non-DIRECT rules, e.g. app定位 -> 抖音定位): captured even when
+		# they fall inside the bypass CIDRs above. Elements are added by
+		# meow before each DNS answer leaves; a gateway reload flushes
+		# them and fresh queries repopulate.
+		set meow_proxy4 { type ipv4_addr; flags timeout; }
+		set meow_proxy6 { type ipv6_addr; flags timeout; }
 		# LAN clients (by MAC) that skip both capture and the DNS hijack.
 		set bypass_src {
 			type ether_addr
@@ -155,6 +162,8 @@ gen_rules() {
 		echo "		ip6 daddr $fake_ip_range6 meta l4proto tcp redirect to :$tproxy_port"
 	fi
 	cat <<-NFT
+			ip daddr @meow_proxy4 meta l4proto tcp redirect to :$tproxy_port
+			ip6 daddr @meow_proxy6 meta l4proto tcp redirect to :$tproxy_port
 			ip daddr @reserved4 return
 			ip6 daddr @reserved6 return
 			meta l4proto tcp redirect to :$tproxy_port
@@ -187,6 +196,8 @@ gen_rules() {
 		# original destination — a socket-transparent rule matches them on packet 2+
 		# and swallows sustained UDP flows into the unread reply socket (issue #1022).
 		cat <<-NFT
+			ip daddr @meow_proxy4 meta l4proto udp tproxy ip to :$tproxy_port meta mark set $FWMARK accept
+			ip6 daddr @meow_proxy6 meta l4proto udp tproxy ip6 to :$tproxy_port meta mark set $FWMARK accept
 			ip daddr @reserved4 return
 			ip6 daddr @reserved6 return
 			meta nfproto ipv4 meta l4proto udp tproxy ip to :$tproxy_port meta mark set $FWMARK accept
