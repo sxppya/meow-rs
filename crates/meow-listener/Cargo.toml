@@ -129,7 +129,6 @@ smol_str = { workspace = true }
 tun-rs = { workspace = true, optional = true }
 lwip = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
-route_manager = { workspace = true, optional = true }
 meow-dns = { workspace = true, optional = true }
 ipnet = { workspace = true, optional = true }
 # listener-wireguard: vendored boringtun noise (responder side) + the
@@ -214,7 +213,10 @@ windows-sys = { workspace = true, optional = true, features = [
 # listener-tun: global auto-route installs policy rules and a routing table
 # of its own over rtnetlink (`tun/policy_route.rs`). The same versions
 # route_manager already pulls in on Linux.
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(not(target_os = "android"))'.dependencies]
+route_manager = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 netlink-packet-core = { version = "0.9", optional = true }
 netlink-packet-route = { version = "0.33", optional = true }
 netlink-sys = { version = "0.8", optional = true }

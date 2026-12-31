@@ -8,7 +8,73 @@
 //! failures normally warn. Split exclusion plans require all fragments.
 
 use ipnet::IpNet;
+#[cfg(not(target_os = "android"))]
 use route_manager::{Route, RouteManager};
+
+/// Android: route_manager has no Android backend. Minimal local stand-in
+/// with the same surface RouteGuard uses, shelling out to `ip route`
+/// (BoxProxy runs the core as root).
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone)]
+pub(super) struct Route {
+    destination: std::net::IpAddr,
+    prefix: u8,
+    if_index: Option<u32>,
+}
+
+#[cfg(target_os = "android")]
+impl Route {
+    pub(super) fn new(destination: std::net::IpAddr, prefix: u8) -> Self {
+        Self { destination, prefix, if_index: None }
+    }
+    pub(super) fn with_if_index(mut self, if_index: u32) -> Self {
+        self.if_index = Some(if_index);
+        self
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(super) struct RouteManager;
+
+#[cfg(target_os = "android")]
+impl RouteManager {
+    pub(super) fn new() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+    fn run(&self, action: &str, route: &Route) -> std::io::Result<()> {
+        let mut cmd = std::process::Command::new("ip");
+        cmd.args(["route", action, &format!("{}/{}", route.destination, route.prefix)]);
+        if let Some(idx) = route.if_index {
+            let mut buf = [0u8; 16];
+            let name = unsafe {
+                if libc::if_indextoname(idx, buf.as_mut_ptr() as *mut libc::c_char).is_null() {
+                    None
+                } else {
+                    Some(std::ffi::CStr::from_ptr(buf.as_ptr() as *const libc::c_char)
+                        .to_string_lossy().into_owned())
+                }
+            };
+            if let Some(name) = name {
+                cmd.args(["dev", &name]);
+            }
+        }
+        let out = cmd.output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "ip route {action} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )))
+        }
+    }
+    pub(super) fn add(&mut self, route: &Route) -> std::io::Result<()> {
+        self.run("add", route)
+    }
+    pub(super) fn delete(&mut self, route: &Route) -> std::io::Result<()> {
+        self.run("del", route)
+    }
+}
 use tracing::{debug, warn};
 
 pub(super) trait RouteOps {
@@ -91,7 +157,7 @@ impl<M: RouteOps> Drop for RouteGuard<M> {
 /// and the kernel lists `0.0.0.0/1` *before* the real default — so the
 /// mask must be `/0`, not just the destination.
 pub(super) fn default_interface() -> std::io::Result<String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let table = std::fs::read_to_string("/proc/net/route")?;
         parse_default_interface(&table).ok_or_else(|| {
@@ -111,7 +177,7 @@ pub(super) fn default_interface() -> std::io::Result<String> {
             )
         })
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows")))]
     {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
