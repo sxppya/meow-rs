@@ -11,6 +11,13 @@ set -u
 
 URL="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.list"
 OUT=/etc/meow/bypass-cidrs.txt
+# Respect the meow-bypass toggle: while bypass is off (.off present, no
+# active list), refresh the parked list only; never re-enable bypass.
+PARKED=0
+if [ -f "$OUT.off" ] && [ ! -f "$OUT" ]; then
+	OUT=$OUT.off
+	PARKED=1
+fi
 TMP=/tmp/meow-cnip-bypass.$$
 PROXY=http://127.0.0.1:7890
 
@@ -48,6 +55,6 @@ mv "$TMP.clean" "$OUT"
 logger -t meow-cnip-bypass "updated bypass list: $count prefixes"
 echo "updated: $count prefixes"
 
-if [ "${1:-}" != "--no-reload" ]; then
+if [ "$PARKED" = 0 ] && [ "${1:-}" != "--no-reload" ]; then
 	/usr/share/meow/gateway.sh up
 fi
