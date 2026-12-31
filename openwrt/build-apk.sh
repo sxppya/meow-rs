@@ -145,6 +145,7 @@ build_meow() {
     install -m 755 "$SCRIPT_DIR/meow/files/gateway.sh" "$d/usr/share/meow/gateway.sh"
     install -m 755 "$SCRIPT_DIR/meow/files/meow-cnip-bypass.sh" "$d/usr/bin/meow-cnip-bypass"
     install -m 755 "$SCRIPT_DIR/meow/files/meow-bypass.sh" "$d/usr/bin/meow-bypass"
+    install -m 755 "$SCRIPT_DIR/meow/files/meow-force.sh" "$d/usr/bin/meow-force"
     install -m 755 "$SCRIPT_DIR/meow/files/arp-hijack.sh" "$d/usr/share/meow/arp-hijack.sh"
     install -m 755 "$SCRIPT_DIR/meow/files/meow-arp.init" "$d/etc/init.d/meow-arp"
     install -m 755 "$SCRIPT_DIR/meow/files/meow.uci-defaults" "$d/etc/uci-defaults/80_meow"

@@ -525,3 +525,21 @@ msgstr "大陆绕过已开启。"
 
 msgid "Mainland bypass off."
 msgstr "大陆绕过已关闭。"
+
+msgid "Force capture"
+msgstr "强制抓取"
+
+msgid "Save list"
+msgstr "保存名单"
+
+msgid "Devices listed by MAC (one per line) always enter meow, overriding the mainland bypass; rules decide. Other devices keep the bypass."
+msgstr "名单内设备（按 MAC，一行一个）始终进 meow，优先于大陆绕过，由规则决定走向；其他设备保持绕过。"
+
+msgid "Force capture on."
+msgstr "强制抓取已开启。"
+
+msgid "Force capture off."
+msgstr "强制抓取已关闭。"
+
+msgid "Force capture list saved."
+msgstr "强制抓取名单已保存。"

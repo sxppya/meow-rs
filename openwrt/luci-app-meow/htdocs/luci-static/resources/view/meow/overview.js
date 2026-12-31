@@ -47,7 +47,13 @@ function tabLink(tab, text) {
 
 return view.extend({
 	load: function() {
-		return uci.load('meow');
+		var self = this;
+		return Promise.all([
+			uci.load('meow'),
+			L.resolveDefault(fs.exec('/usr/bin/meow-force', [ 'list' ]), null)
+		]).then(function(r) {
+			self.forceListText = r[1] ? String(r[1].stdout || '').trim() : '';
+		});
 	},
 
 	gatewayActive: function() {
@@ -86,10 +92,11 @@ return view.extend({
 			L.resolveDefault(meow.api('GET', '/configs'), null),
 			L.resolveDefault(meow.api('GET', '/connections'), null),
 			this.gatewayActive(),
-			L.resolveDefault(fs.exec('/usr/bin/meow-bypass', [ 'status' ]), null)
+			L.resolveDefault(fs.exec('/usr/bin/meow-bypass', [ 'status' ]), null),
+			L.resolveDefault(fs.exec('/usr/bin/meow-force', [ 'status' ]), null)
 		]).then(function(r) {
 			var running = r[0], version = r[1], cfg = r[2], conns = r[3],
-			    gateway = r[4], bypass = r[5], now = Date.now();
+			    gateway = r[4], bypass = r[5], force = r[6], now = Date.now();
 
 			var bypassOn = bypass && String(bypass.stdout || '').trim() === 'on';
 			self.bypassOn = bypassOn;
@@ -103,6 +110,16 @@ return view.extend({
 						bypassOn
 							? _('Mainland IPs skip meow in the kernel. App location rules (e.g. Douyin) do not take effect.')
 							: _('All traffic enters meow; rules decide. App location rules take effect, memory use is higher.')) ]
+				: '-');
+
+			var forceOn = force && String(force.stdout || '').trim() === 'on';
+			self.forceOn = forceOn;
+			dom.content(nodes.force, force
+				? [ badge(forceOn ? 'ok' : 'warn', forceOn ? _('On') : _('Off')), ' ',
+					E('button', {
+						'class': 'cbi-button ' + (forceOn ? 'cbi-button-negative' : 'cbi-button-positive'),
+						'click': ui.createHandlerFn(self, 'handleForce')
+					}, forceOn ? _('Turn off') : _('Turn on')) ]
 				: '-');
 
 			dom.content(nodes.banner, self.renderBanner(enabled, running));
@@ -197,6 +214,37 @@ return view.extend({
 		});
 	},
 
+	handleForce: function() {
+		var self = this;
+		var action = this.forceOn ? 'off' : 'on';
+		return fs.exec('/usr/bin/meow-force', [ action ]).then(function(res) {
+			if (res.code !== 0)
+				throw new Error(res.stderr || _('Command failed'));
+			meow.addTimeLimitedNotification(null, E('p',
+				action === 'on' ? _('Force capture on.') : _('Force capture off.')), 3000, 'info');
+		}).catch(function(e) {
+			ui.addNotification(null, E('p', e.message), 'error');
+		}).then(function() {
+			return self.refresh(self.nodes);
+		});
+	},
+
+	handleForceSave: function() {
+		var self = this;
+		var macs = String(this.nodes.forceMacs.value || '').split(/\s+/)
+			.filter(function(s) { return s && s.charAt(0) !== '#'; });
+		return fs.exec('/usr/bin/meow-force', [ 'set' ].concat(macs)).then(function(res) {
+			if (res.code !== 0)
+				throw new Error(res.stderr || _('Command failed'));
+			meow.addTimeLimitedNotification(null, E('p',
+				_('Force capture list saved.')), 3000, 'info');
+		}).catch(function(e) {
+			ui.addNotification(null, E('p', e.message), 'error');
+		}).then(function() {
+			return self.refresh(self.nodes);
+		});
+	},
+
 	handleStart: function() { return this.service('start'); },
 	handleStop: function() { return this.service('stop'); },
 	handleRestart: function() { return this.service('restart'); },
@@ -226,6 +274,13 @@ return view.extend({
 			service: E('span', {}, _('Collecting data…')),
 			gateway: E('span', {}, '-'),
 			bypass: E('span', {}, '-'),
+			force: E('span', {}, '-'),
+			forceMacs: E('textarea', {
+				'class': 'cbi-input-textarea',
+				'rows': 3,
+				'style': 'width: 100%; font-family: monospace;',
+				'placeholder': 'aa:bb:cc:dd:ee:ff'
+			}, this.forceListText || ''),
 			modeHelp: E('div', { 'style': 'margin-top: .4em; color: #888;' }),
 			rate: E('span', {}, '-'),
 			totals: E('span', {}, '-'),
@@ -258,6 +313,18 @@ return view.extend({
 					row(_('Service'), nodes.service),
 					row(_('Transparent proxy'), nodes.gateway),
 					row(_('Mainland bypass'), nodes.bypass),
+					row(_('Force capture'), E('div', {}, [
+						nodes.force,
+						E('div', { 'style': 'margin-top: .4em;' }, nodes.forceMacs),
+						E('div', { 'style': 'margin-top: .4em;' }, [
+							E('button', {
+								'class': 'cbi-button cbi-button-apply',
+								'click': ui.createHandlerFn(self, 'handleForceSave')
+							}, _('Save list'))
+						]),
+						E('div', { 'style': 'margin-top: .4em; color: #888;' },
+							_('Devices listed by MAC (one per line) always enter meow, overriding the mainland bypass; rules decide. Other devices keep the bypass.'))
+					])),
 					row(_('Proxy mode'), E('div', {}, [
 						E('div', { 'class': 'cbi-page-actions', 'style': 'text-align: left; padding: 0;' },
 							nodes.modeButtons),

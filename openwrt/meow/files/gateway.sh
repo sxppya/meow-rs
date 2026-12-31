@@ -78,7 +78,7 @@ port_listening() {
 }
 
 gen_rules() {
-	local device="$1" extra4="" extra6="" macs="" cidr mac
+	local device="$1" extra4="" extra6="" macs="" force_macs="" cidr mac line
 
 	for cidr in $bypass; do
 		case "$cidr" in
@@ -102,6 +102,26 @@ gen_rules() {
 	for mac in $bypass_mac; do
 		macs="${macs:+$macs, }$mac"
 	done
+	# Force-capture list (router equivalent of per-app CNIP exceptions):
+	# devices listed in /etc/meow/force-macs.txt (one MAC per line, '#'
+	# comments ok) are captured into meow even for bypass destinations,
+	# so rules decide (mainland DIRECT, app-location groups via SNI).
+	# Active only while /etc/meow/force-macs.enabled exists (meow-force
+	# on|off); the list itself is kept while off. Invalid lines are
+	# skipped, duplicates dropped; empty/off = rules unchanged.
+	if [ -f /etc/meow/force-macs.enabled ] && [ -f /etc/meow/force-macs.txt ]; then
+		local h='[0-9a-f][0-9a-f]'
+		while IFS= read -r line || [ -n "$line" ]; do
+			mac=$(echo "$line" | tr 'A-F' 'a-f' | tr -d ' \t\r')
+			case "$mac" in
+				''|'#'*) continue ;;
+				$h:$h:$h:$h:$h:$h) ;;
+				*) continue ;;
+			esac
+			case ", $force_macs," in *", $mac,"*) continue ;; esac
+			force_macs="${force_macs:+$force_macs, }$mac"
+		done < /etc/meow/force-macs.txt
+	fi
 
 	# TCP goes through nat REDIRECT in BOTH modes (dstnat chain): meow's TCP
 	# listener recovers the original destination with SO_ORIGINAL_DST, which
@@ -111,17 +131,28 @@ gen_rules() {
 	# equivalent and a real IP_TRANSPARENT listener, so it uses TPROXY.
 	cat <<-NFT
 	table inet meow_gateway {
+		# Private/reserved destinations always skip capture, even for
+		# force-capture devices. Bypass CIDRs (cnip list + UCI bypass)
+		# live in separate sets so force-capture can override only them.
 		set reserved4 {
 			type ipv4_addr; flags interval; auto-merge
 			elements = {
 				0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
 				169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16,
-				224.0.0.0/4, 240.0.0.0/4$extra4
+				224.0.0.0/4, 240.0.0.0/4
 			}
 		}
 		set reserved6 {
 			type ipv6_addr; flags interval; auto-merge
-			elements = { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8$extra6 }
+			elements = { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 }
+		}
+		set bypass4 {
+			type ipv4_addr; flags interval; auto-merge
+			elements = { 240.0.0.0/4$extra4 }
+		}
+		set bypass6 {
+			type ipv6_addr; flags interval; auto-merge
+			elements = { ff00::/8$extra6 }
 		}
 		# Destinations meow's dns.nftset verdict routed through the core
 		# (non-DIRECT rules, e.g. app定位 -> 抖音定位): captured even when
@@ -135,6 +166,15 @@ gen_rules() {
 			type ether_addr
 	NFT
 	[ -n "$macs" ] && echo "		elements = { $macs }"
+	cat <<-NFT
+		}
+		# LAN clients (by MAC) force-captured into meow even for bypass
+		# destinations (see force-macs.txt parsing above). Empty unless
+		# the force list is enabled and non-empty.
+		set force_src {
+			type ether_addr
+	NFT
+	[ -n "$force_macs" ] && echo "		elements = { $force_macs }"
 	cat <<-NFT
 		}
 
@@ -166,6 +206,14 @@ gen_rules() {
 			ip6 daddr @meow_proxy6 meta l4proto tcp redirect to :$tproxy_port
 			ip daddr @reserved4 return
 			ip6 daddr @reserved6 return
+	NFT
+	# Force-capture devices override the bypass CIDRs below (but not
+	# the private/reserved sets above, so LAN traffic stays local).
+	[ -n "$force_macs" ] &&
+		echo "		ether saddr @force_src meta l4proto tcp redirect to :$tproxy_port"
+	cat <<-NFT
+			ip daddr @bypass4 return
+			ip6 daddr @bypass6 return
 			meta l4proto tcp redirect to :$tproxy_port
 		}
 	NFT
@@ -200,6 +248,15 @@ gen_rules() {
 			ip6 daddr @meow_proxy6 meta l4proto udp tproxy ip6 to :$tproxy_port meta mark set $FWMARK accept
 			ip daddr @reserved4 return
 			ip6 daddr @reserved6 return
+		NFT
+		if [ -n "$force_macs" ]; then
+			echo "		ether saddr @force_src meta nfproto ipv4 meta l4proto udp tproxy ip to :$tproxy_port meta mark set $FWMARK accept"
+			[ "$ipv6" -eq 1 ] &&
+				echo "		ether saddr @force_src meta nfproto ipv6 meta l4proto udp tproxy ip6 to :$tproxy_port meta mark set $FWMARK accept"
+		fi
+		cat <<-NFT
+			ip daddr @bypass4 return
+			ip6 daddr @bypass6 return
 			meta nfproto ipv4 meta l4proto udp tproxy ip to :$tproxy_port meta mark set $FWMARK accept
 		NFT
 		[ "$ipv6" -eq 1 ] &&
