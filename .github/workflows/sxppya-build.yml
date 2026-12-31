@@ -1,0 +1,107 @@
+name: sxppya build
+
+# Fork build: meow core (OpenWrt flavour, aarch64_cortex-a53) +
+# luci-app-meow with the zh_Hans translation compiled to .lmo.
+# Publishes both .apk files to the rolling `sxppya-latest` prerelease.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "openwrt/**"
+      - ".github/workflows/sxppya-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sxppya-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Compute version
+        id: ver
+        run: |
+          set -euo pipefail
+          base=$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n1)
+          stamp=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d%H%M HEAD)
+          echo "version=${base}_git${stamp}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust toolchain
+        run: |
+          set -euo pipefail
+          tc=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          rustup toolchain install "$tc" --profile minimal --no-self-update
+          rustup target add --toolchain "$tc" aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: false
+          key: sxppya-aarch64-musl
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - run: cargo install --locked cargo-zigbuild --version 0.23.2
+
+      - name: Build meow (OpenWrt flavour)
+        env:
+          CARGO_TARGET_DIR: target/openwrt
+        run: |
+          cargo zigbuild --release --locked \
+            --no-default-features --features full \
+            --target aarch64-unknown-linux-musl \
+            --bin meow
+
+      - name: Compile zh_Hans translation
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/po2lmo/lib
+          base=https://raw.githubusercontent.com/openwrt/luci/master/modules/luci-base/src
+          curl -fsSL "$base/po2lmo.c" -o /tmp/po2lmo/po2lmo.c
+          curl -fsSL "$base/lib/lmo.c" -o /tmp/po2lmo/lib/lmo.c
+          curl -fsSL "$base/lib/lmo.h" -o /tmp/po2lmo/lib/lmo.h
+          gcc -O2 -o /tmp/po2lmo/po2lmo /tmp/po2lmo/po2lmo.c /tmp/po2lmo/lib/lmo.c
+          dest=openwrt/luci-app-meow/root/usr/lib/lua/luci/i18n
+          mkdir -p "$dest"
+          /tmp/po2lmo/po2lmo openwrt/luci-app-meow/po/zh_Hans/meow.po "$dest/meow.zh-cn.lmo"
+          ls -l "$dest"
+
+      - name: Package apks
+        run: |
+          set -euo pipefail
+          bash openwrt/install-apk-tools.sh "$HOME/.cache/apk-tools"
+          ver="${{ steps.ver.outputs.version }}"
+          sudo APK="$HOME/.cache/apk-tools/apk" bash openwrt/build-apk.sh meow \
+            --binary target/openwrt/aarch64-unknown-linux-musl/release/meow \
+            --version "${ver}-r1" --arch aarch64_cortex-a53 --outdir dist
+          sudo APK="$HOME/.cache/apk-tools/apk" bash openwrt/build-apk.sh luci \
+            --version "${ver}-r1" --outdir dist
+          sudo chown -R "$(id -u):$(id -g)" dist
+          cd dist
+          for f in *.apk; do sha256sum "$f" > "$f.sha256"; done
+          ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meow-sxppya-apk
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish to sxppya-latest prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view sxppya-latest >/dev/null 2>&1 || \
+            gh release create sxppya-latest --prerelease \
+              --title "sxppya build (zh_Hans LuCI)" \
+              --notes "Fork build: meow core + luci-app-meow with Simplified Chinese UI. Install with: apk add --allow-untrusted --no-network ./meow_*.apk ./luci-app-meow_*.apk"
+          gh release upload sxppya-latest dist/* --clobber
