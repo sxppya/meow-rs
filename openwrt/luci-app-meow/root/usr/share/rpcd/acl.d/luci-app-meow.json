@@ -12,6 +12,7 @@
 			"file": {
 				"/sbin/logread -e meow": [ "exec" ],
 				"/usr/share/meow/gateway.sh status": [ "exec" ],
+				"/usr/bin/meow-bypass status": [ "exec" ],
 				"/usr/share/meow/arp-hijack.sh clients": [ "exec" ],
 				"/usr/libexec/meow-api GET /version": [ "exec" ],
 				"/usr/libexec/meow-api GET /configs": [ "exec" ],
@@ -28,6 +29,8 @@
 				"/etc/init.d/meow start": [ "exec" ],
 				"/etc/init.d/meow stop": [ "exec" ],
 				"/etc/init.d/meow restart": [ "exec" ],
+				"/usr/bin/meow-bypass on": [ "exec" ],
+				"/usr/bin/meow-bypass off": [ "exec" ],
 				"/etc/init.d/meow-arp restart": [ "exec" ],
 				"/usr/libexec/meow-api PATCH /configs *": [ "exec" ],
 				"/etc/meow/config.yaml": [ "write" ],

@@ -504,3 +504,24 @@ msgstr "meow 已停止。"
 
 msgid "or set one in Settings"
 msgstr "或在「设置」中手动设置"
+
+msgid "Mainland bypass"
+msgstr "大陆绕过"
+
+msgid "Turn off"
+msgstr "关闭"
+
+msgid "Turn on"
+msgstr "开启"
+
+msgid "Mainland IPs skip meow in the kernel. App location rules (e.g. Douyin) do not take effect."
+msgstr "大陆 IP 在内核层跳过 meow，抖音定位等规则不生效。"
+
+msgid "All traffic enters meow; rules decide. App location rules take effect, memory use is higher."
+msgstr "全部流量进 meow 由规则决定，抖音定位生效，内存占用更高。"
+
+msgid "Mainland bypass on."
+msgstr "大陆绕过已开启。"
+
+msgid "Mainland bypass off."
+msgstr "大陆绕过已关闭。"

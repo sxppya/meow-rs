@@ -85,10 +85,25 @@ return view.extend({
 			L.resolveDefault(meow.api('GET', '/version'), null),
 			L.resolveDefault(meow.api('GET', '/configs'), null),
 			L.resolveDefault(meow.api('GET', '/connections'), null),
-			this.gatewayActive()
+			this.gatewayActive(),
+			L.resolveDefault(fs.exec('/usr/bin/meow-bypass', [ 'status' ]), null)
 		]).then(function(r) {
 			var running = r[0], version = r[1], cfg = r[2], conns = r[3],
-			    gateway = r[4], now = Date.now();
+			    gateway = r[4], bypass = r[5], now = Date.now();
+
+			var bypassOn = bypass && String(bypass.stdout || '').trim() === 'on';
+			self.bypassOn = bypassOn;
+			dom.content(nodes.bypass, bypass
+				? [ badge(bypassOn ? 'ok' : 'warn', bypassOn ? _('On') : _('Off')), ' ',
+					E('button', {
+						'class': 'cbi-button ' + (bypassOn ? 'cbi-button-negative' : 'cbi-button-positive'),
+						'click': ui.createHandlerFn(self, 'handleBypass')
+					}, bypassOn ? _('Turn off') : _('Turn on')),
+					E('div', { 'style': 'margin-top: .4em; color: #888;' },
+						bypassOn
+							? _('Mainland IPs skip meow in the kernel. App location rules (e.g. Douyin) do not take effect.')
+							: _('All traffic enters meow; rules decide. App location rules take effect, memory use is higher.')) ]
+				: '-');
 
 			dom.content(nodes.banner, self.renderBanner(enabled, running));
 			dom.content(nodes.service, running
@@ -167,6 +182,21 @@ return view.extend({
 		});
 	},
 
+	handleBypass: function() {
+		var self = this;
+		var action = this.bypassOn ? 'off' : 'on';
+		return fs.exec('/usr/bin/meow-bypass', [ action ]).then(function(res) {
+			if (res.code !== 0)
+				throw new Error(res.stderr || _('Command failed'));
+			meow.addTimeLimitedNotification(null, E('p',
+				action === 'on' ? _('Mainland bypass on.') : _('Mainland bypass off.')), 3000, 'info');
+		}).catch(function(e) {
+			ui.addNotification(null, E('p', e.message), 'error');
+		}).then(function() {
+			return self.refresh(self.nodes);
+		});
+	},
+
 	handleStart: function() { return this.service('start'); },
 	handleStop: function() { return this.service('stop'); },
 	handleRestart: function() { return this.service('restart'); },
@@ -195,6 +225,7 @@ return view.extend({
 			banner: E('div'),
 			service: E('span', {}, _('Collecting data…')),
 			gateway: E('span', {}, '-'),
+			bypass: E('span', {}, '-'),
 			modeHelp: E('div', { 'style': 'margin-top: .4em; color: #888;' }),
 			rate: E('span', {}, '-'),
 			totals: E('span', {}, '-'),
@@ -226,6 +257,7 @@ return view.extend({
 				E('table', { 'class': 'table' }, [
 					row(_('Service'), nodes.service),
 					row(_('Transparent proxy'), nodes.gateway),
+					row(_('Mainland bypass'), nodes.bypass),
 					row(_('Proxy mode'), E('div', {}, [
 						E('div', { 'class': 'cbi-page-actions', 'style': 'text-align: left; padding: 0;' },
 							nodes.modeButtons),
