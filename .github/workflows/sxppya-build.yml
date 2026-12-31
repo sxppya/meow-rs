@@ -57,6 +57,19 @@ jobs:
             --target aarch64-unknown-linux-musl \
             --bin meow
 
+      - name: Build meow (Android arm64)
+        run: |
+          set -euo pipefail
+          tc=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          rustup target add --toolchain "$tc" aarch64-linux-android
+          cargo install --locked cargo-ndk
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          cargo ndk -t arm64-v8a --platform 24 build --release --locked \
+            --no-default-features --features full --bin meow
+          mkdir -p dist
+          ver="${{ steps.ver.outputs.version }}"
+          cp target/aarch64-linux-android/release/meow "dist/meow-android-arm64-${ver}"
+          file "dist/meow-android-arm64-${ver}"
       - name: Package apks
         run: |
           set -euo pipefail
@@ -69,7 +82,7 @@ jobs:
             --version "${ver}-r1" --outdir dist
           sudo chown -R "$(id -u):$(id -g)" dist
           cd dist
-          for f in *.apk; do sha256sum "$f" > "$f.sha256"; done
+          for f in *.apk meow-android-arm64-*; do sha256sum "$f" > "$f.sha256"; done
           ls -l
 
       - uses: actions/upload-artifact@v4
