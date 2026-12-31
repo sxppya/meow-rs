@@ -63,15 +63,14 @@ jobs:
       - name: Compile zh_Hans translation
         run: |
           set -euo pipefail
-          mkdir -p /tmp/po2lmo/lib
-          base=https://raw.githubusercontent.com/openwrt/luci/master/modules/luci-base/src
-          curl -fsSL "$base/po2lmo.c" -o /tmp/po2lmo/po2lmo.c
-          curl -fsSL "$base/lib/lmo.c" -o /tmp/po2lmo/lib/lmo.c
-          curl -fsSL "$base/lib/lmo.h" -o /tmp/po2lmo/lib/lmo.h
-          gcc -O2 -o /tmp/po2lmo/po2lmo /tmp/po2lmo/po2lmo.c /tmp/po2lmo/lib/lmo.c
+          git clone -q --depth 1 --filter=blob:none --sparse \
+            https://github.com/openwrt/luci /tmp/luci-src
+          git -C /tmp/luci-src sparse-checkout set modules/luci-base/src
+          make -C /tmp/luci-src/modules/luci-base/src po2lmo CC=gcc
           dest=openwrt/luci-app-meow/root/usr/lib/lua/luci/i18n
           mkdir -p "$dest"
-          /tmp/po2lmo/po2lmo openwrt/luci-app-meow/po/zh_Hans/meow.po "$dest/meow.zh-cn.lmo"
+          /tmp/luci-src/modules/luci-base/src/po2lmo \
+            openwrt/luci-app-meow/po/zh_Hans/meow.po "$dest/meow.zh-cn.lmo"
           ls -l "$dest"
 
       - name: Package apks
