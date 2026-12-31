@@ -86,6 +86,19 @@ gen_rules() {
 			*) extra4="$extra4, $cidr" ;;
 		esac
 	done
+	# Destination bypass CIDRs from file (one per line, '#' comments ok):
+	# e.g. a cnip list refreshed by meow-cnip-bypass, so mainland
+	# destinations skip capture and keep kernel forwarding.
+	if [ -f /etc/meow/bypass-cidrs.txt ]; then
+		while IFS= read -r cidr || [ -n "$cidr" ]; do
+			case "$cidr" in
+				''|'#'*) continue ;;
+				*[!0-9a-fA-F.:/]*) continue ;;
+				*:*) extra6="$extra6, $cidr" ;;
+				*) extra4="$extra4, $cidr" ;;
+			esac
+		done < /etc/meow/bypass-cidrs.txt
+	fi
 	for mac in $bypass_mac; do
 		macs="${macs:+$macs, }$mac"
 	done
