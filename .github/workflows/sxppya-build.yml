@@ -101,4 +101,10 @@ jobs:
             gh release create sxppya-latest --prerelease \
               --title "sxppya build" \
               --notes "Fork build: meow core + luci-app-meow. Install with: apk add --allow-untrusted --no-network ./meow_*.apk ./luci-app-meow_*.apk"
+                    for name in $(gh release view sxppya-latest --json assets --jq '.assets[].name'); do
+            case "$name" in
+              meow_*.apk|meow_*.apk.sha256|luci-app-meow_*.apk|luci-app-meow_*.apk.sha256|meow-v*-aarch64-unknown-linux-musl.tar.gz|meow-v*-aarch64-unknown-linux-musl.tar.gz.sha256)
+                [ -e "dist/$name" ] || gh release delete-asset sxppya-latest "$name" --yes ;;
+            esac
+          done
           gh release upload sxppya-latest dist/* --clobber
