@@ -346,9 +346,9 @@ case "$1" in
 		# anyway so the rules fail closed rather than leaking traffic).
 		load_config
 		i=0
-		while [ $i -lt 150 ]; do
+		while [ $i -lt 30 ]; do
 			port_listening "$tproxy_port" && exit 0
-			sleep 0.2
+			sleep 1
 			i=$((i + 1))
 		done
 		logger -t meow "gateway: :$tproxy_port not listening after 30s"
