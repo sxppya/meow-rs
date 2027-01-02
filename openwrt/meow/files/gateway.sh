@@ -104,8 +104,16 @@ gen_rules() {
 	done
 	# Force-capture list (router equivalent of per-app CNIP exceptions):
 	# devices listed in /etc/meow/force-macs.txt (one MAC per line, '#'
-	# comments ok) are captured into meow even for bypass destinations,
-	# so rules decide (mainland DIRECT, app-location groups via SNI).
+	# comments ok) have their TCP captured into meow even for bypass
+	# destinations, so rules decide (mainland DIRECT, app-location
+	# groups via SNI). UDP is deliberately NOT force-captured past the
+	# bypass sets: bypass (cnip) UDP keeps kernel forwarding for these
+	# devices too, and non-bypass UDP is captured by the catch-all
+	# TPROXY rules anyway. Forcing cnip UDP in made P2P apps (e.g.
+	# Douyin peer flows, hundreds of UDP flows per device) allocate a
+	# full userspace flow per peer in meow and balloon its RSS, for
+	# traffic that rules would only send DIRECT. App-location SNI
+	# matching is TCP, so it is unaffected.
 	# Active only while /etc/meow/force-macs.enabled exists (meow-force
 	# on|off); the list itself is kept while off. Invalid lines are
 	# skipped, duplicates dropped; empty/off = rules unchanged.
@@ -168,9 +176,9 @@ gen_rules() {
 	[ -n "$macs" ] && echo "		elements = { $macs }"
 	cat <<-NFT
 		}
-		# LAN clients (by MAC) force-captured into meow even for bypass
-		# destinations (see force-macs.txt parsing above). Empty unless
-		# the force list is enabled and non-empty.
+		# LAN clients (by MAC) whose TCP is force-captured into meow
+		# even for bypass destinations (see force-macs.txt parsing
+		# above). Empty unless the force list is enabled and non-empty.
 		set force_src {
 			type ether_addr
 	NFT
@@ -207,8 +215,9 @@ gen_rules() {
 			ip daddr @reserved4 return
 			ip6 daddr @reserved6 return
 	NFT
-	# Force-capture devices override the bypass CIDRs below (but not
-	# the private/reserved sets above, so LAN traffic stays local).
+	# Force-capture devices override the bypass CIDRs below for TCP
+	# (but not the private/reserved sets above, so LAN traffic stays
+	# local). UDP has no equivalent override — see mangle_tproxy.
 	[ -n "$force_macs" ] &&
 		echo "		ether saddr @force_src meta l4proto tcp redirect to :$tproxy_port"
 	cat <<-NFT
@@ -249,11 +258,15 @@ gen_rules() {
 			ip daddr @reserved4 return
 			ip6 daddr @reserved6 return
 		NFT
-		if [ -n "$force_macs" ]; then
-			echo "		ether saddr @force_src meta nfproto ipv4 meta l4proto udp tproxy ip to :$tproxy_port meta mark set $FWMARK accept"
-			[ "$ipv6" -eq 1 ] &&
-				echo "		ether saddr @force_src meta nfproto ipv6 meta l4proto udp tproxy ip6 to :$tproxy_port meta mark set $FWMARK accept"
-		fi
+		# No force_src override here: force-capture is TCP-only.
+		# Bypass (cnip) UDP from force-listed devices returns below
+		# and keeps kernel forwarding like every other device —
+		# P2P apps open hundreds of UDP peer flows that would each
+		# cost a full userspace flow in meow (RSS balloon) only to be
+		# ruled DIRECT. Non-bypass UDP from those devices is still
+		# captured by the catch-all TPROXY rules below, and
+		# dns.nftset-verdict destinations stay captured via
+		# @meow_proxy4/6 above.
 		cat <<-NFT
 			ip daddr @bypass4 return
 			ip6 daddr @bypass6 return
