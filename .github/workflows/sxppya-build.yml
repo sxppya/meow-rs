@@ -57,19 +57,20 @@ jobs:
             --target aarch64-unknown-linux-musl \
             --bin meow
 
-      - name: Build meow (Android arm64)
+      - name: Fetch upstream musl core (Android/BoxProxy)
+        # Android uses the upstream static musl binary (BoxProxy runs it
+        # as root); it already ships mimalloc. Do not block apk publish
+        # if the upstream tag is not out yet.
+        continue-on-error: true
         run: |
           set -euo pipefail
-          tc=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
-          rustup target add --toolchain "$tc" aarch64-linux-android
-          cargo install --locked cargo-ndk
-          export ANDROID_NDK_HOME="${ANDROID_NDK_ROOT:-$ANDROID_NDK_HOME}"
-          cargo ndk -t arm64-v8a --platform 24 build --release --locked \
-            --no-default-features --features full --bin meow
+          base=$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n1)
           mkdir -p dist
-          ver="${{ steps.ver.outputs.version }}"
-          cp target/aarch64-linux-android/release/meow "dist/meow-android-arm64-${ver}"
-          file "dist/meow-android-arm64-${ver}"
+          cd dist
+          curl -fsSLO "https://github.com/meow-rs/meow-rs/releases/download/v${base}/meow-v${base}-aarch64-unknown-linux-musl.tar.gz"
+          curl -fsSLO "https://github.com/meow-rs/meow-rs/releases/download/v${base}/meow-v${base}-aarch64-unknown-linux-musl.tar.gz.sha256"
+          sha256sum -c "meow-v${base}-aarch64-unknown-linux-musl.tar.gz.sha256"
+          ls -l
       - name: Package apks
         run: |
           set -euo pipefail
@@ -82,7 +83,7 @@ jobs:
             --version "${ver}-r1" --outdir dist
           sudo chown -R "$(id -u):$(id -g)" dist
           cd dist
-          for f in *.apk meow-android-arm64-*; do sha256sum "$f" > "$f.sha256"; done
+          for f in *.apk; do sha256sum "$f" > "$f.sha256"; done
           ls -l
 
       - uses: actions/upload-artifact@v4
